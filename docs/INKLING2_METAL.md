@@ -380,3 +380,44 @@ been executed on the M4; rerun the focused test and benchmark (also with
 `DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1` for the focused test).
 Same-GGUF parity, long-context performance beyond 8192 keys, and end-to-end
 model throughput remain unverified.
+
+
+## Experimental split-K batched prefill
+
+The existing batched prefill remains the default. Set
+`DS4_INKLING2_PREFILL_SPLIT_K=1` to opt in to a two-pass full-attention
+path for batches with at least 2048 total visible keys (old context plus
+the chunk). Sliding and shorter attention retain the existing kernel.
+Each partial threadgroup handles one query/head and up to 256 causal
+keys; old keys and values come from the FP16 ring, new rows from the
+contiguous FP32 chunk with the same FP16 rounding as baseline.
+The merge visits only nonempty causal tiles and adds each query's
+sink once.
+
+Scratch is device-owned and limited to 32 MiB for the active allocation,
+with at most 32 query tokens per internal dispatch chunk. A replaced
+allocation stays alive until pending commands complete. The scratch
+limit does not constrain the model scheduler's 512-token chunk capacity;
+the wrapper partitions the query rows without appending KV between
+subchunks. Allocation failure falls back to baseline.
+
+The focused test compares both paths on the same tensors (24/8 heads,
+128 dimensions, relative extent 1024), with wraparound, threshold/tile
+boundaries, multiple chunks, near-maximum absolute positions, optional
+bias/sink, sliding fallback, and repeated dispatches in one command
+batch. The M4 benchmark alternates baseline and experimental prefill on
+the same synthetic inputs with 2048/8192 cached keys and 8/32/128/512
+query tokens, reporting ms/chunk, ms/query and speedup. Run:
+
+```sh
+make test-inkling2-metal
+DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1 make test-inkling2-metal
+make inkling2-metal-m4-bench
+```
+
+This is an experimental candidate, not an asserted performance gain.
+It requires compilation and numerical validation on Apple Metal and
+same-input M4 measurements before any default change. Large batched
+prefills already have substantial query-level parallelism; split-K
+may increase traffic or dispatch overhead and regress performance.
+No model weights are used in these benchmarks.

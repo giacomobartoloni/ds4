@@ -58,6 +58,7 @@ static id<MTLLibrary> g_library;
 static id<MTLCommandBuffer> g_batch_cb;
 /* One Inkling session per device; long-attention scratch persists across visits. */
 static ds4_gpu_tensor *g_inkling_attention_scratch;
+static ds4_gpu_tensor *g_inkling_prefill_split_scratch;
 static id<MTLComputeCommandEncoder> g_batch_enc;
 static BOOL g_batch_encoder_concurrent;
 static BOOL g_batch_has_work;
@@ -11983,6 +11984,8 @@ void ds4_gpu_cleanup(void) {
         (void)ds4_gpu_wait_pending_command_buffers("cleanup");
         ds4_gpu_tensor_free(g_inkling_attention_scratch);
         g_inkling_attention_scratch = NULL;
+        ds4_gpu_tensor_free(g_inkling_prefill_split_scratch);
+        g_inkling_prefill_split_scratch = NULL;
         if (ds4_gpu_stream_expert_timing_summary_enabled() &&
             getenv("DS4_METAL_MEMORY_REPORT") == NULL) {
             ds4_gpu_print_memory_report("at cleanup");
@@ -24959,9 +24962,47 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
         (sink_logits && !ds4_gpu_inkling2_tensor_fits(
             sink_logits, sink_bytes, "batched attention sinks"))) return 0;
 
+    /* Experimental: the existing batched kernel already parallelizes over
+     * query rows. Enable split-K only for explicit same-input A/B evaluation.
+     * Bound transient storage independently of the configured context size. */
+    const char *split_env = getenv("DS4_INKLING2_PREFILL_SPLIT_K");
+    const uint64_t total_keys = (uint64_t)old_count + n_tokens;
+    const uint32_t tiles = (uint32_t)((total_keys + 255u) / 256u);
+    const uint64_t scratch_limit = 32ull * 1024u * 1024u;
+    const uint64_t tile_row_bytes = (uint64_t)tiles * (head_dim + 2u) * sizeof(float);
+    uint32_t chunk = 0u;
+    if (split_env && strcmp(split_env, "1") == 0 &&
+        sliding_window == 0u && total_keys >= 2048u &&
+        tile_row_bytes <= scratch_limit / query_heads) {
+        const uint64_t token_bytes = tile_row_bytes * query_heads;
+        chunk = (uint32_t)(scratch_limit / token_bytes);
+        if (chunk > 32u) chunk = 32u;
+        if (chunk > n_tokens) chunk = n_tokens;
+        const uint64_t scratch_bytes = token_bytes * chunk;
+        if (!g_inkling_prefill_split_scratch ||
+            ds4_gpu_tensor_bytes(g_inkling_prefill_split_scratch) < scratch_bytes) {
+            ds4_gpu_tensor *next = ds4_gpu_tensor_alloc(scratch_bytes);
+            if (!next) {
+                chunk = 0u; /* Existing path remains valid under memory pressure. */
+            } else {
+                if (g_inkling_prefill_split_scratch &&
+                    (g_batch_cb || [g_pending_cbs count] != 0)) {
+                    [g_transient_buffers addObject:
+                        ds4_gpu_tensor_buffer(g_inkling_prefill_split_scratch)];
+                }
+                ds4_gpu_tensor_free(g_inkling_prefill_split_scratch);
+                g_inkling_prefill_split_scratch = next;
+            }
+        }
+    }
+
     @autoreleasepool {
-        id<MTLComputePipelineState> pipeline =
-            ds4_gpu_get_pipeline("kernel_inkling2_attention_prefill");
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(chunk
+            ? "kernel_inkling2_attention_prefill_split_partial"
+            : "kernel_inkling2_attention_prefill");
+        id<MTLComputePipelineState> merge = chunk
+            ? ds4_gpu_get_pipeline("kernel_inkling2_attention_prefill_split_merge") : nil;
+        if (chunk && !merge) return 0;
         if (!pipeline) return 0;
         ds4_gpu_inkling2_attention_prefill_args args = {
             .query_heads = query_heads,
@@ -24981,6 +25022,8 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         if (!enc) return 0;
+        if (enc.dispatchType == MTLDispatchTypeConcurrent)
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:ds4_gpu_tensor_buffer(query)
@@ -24995,12 +25038,60 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
                 offset:ds4_gpu_tensor_offset(new_value_f32) atIndex:5];
         [enc setBuffer:ds4_gpu_tensor_buffer(relative_bias)
                 offset:ds4_gpu_tensor_offset(relative_bias) atIndex:6];
-        [enc setBuffer:ds4_gpu_tensor_buffer(sink_logits)
-                offset:ds4_gpu_tensor_offset(sink_logits) atIndex:7];
-        [enc setBuffer:ds4_gpu_tensor_buffer(out)
-                offset:ds4_gpu_tensor_offset(out) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(query_heads, n_tokens, 1)
-             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (!chunk) {
+            [enc setBuffer:ds4_gpu_tensor_buffer(sink_logits)
+                    offset:ds4_gpu_tensor_offset(sink_logits) atIndex:7];
+            [enc setBuffer:ds4_gpu_tensor_buffer(out)
+                    offset:ds4_gpu_tensor_offset(out) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(query_heads, n_tokens, 1)
+                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            ds4_gpu_tensor *scratch = g_inkling_prefill_split_scratch;
+            for (uint32_t base = 0u; base < n_tokens; base += chunk) {
+                const uint32_t rows = n_tokens - base < chunk ? n_tokens - base : chunk;
+                /* Rebind all partial arguments after each merge dispatch. */
+                [enc setComputePipelineState:pipeline];
+                [enc setBytes:&args length:sizeof(args) atIndex:0];
+                [enc setBuffer:ds4_gpu_tensor_buffer(query)
+                        offset:ds4_gpu_tensor_offset(query) atIndex:1];
+                [enc setBuffer:ds4_gpu_tensor_buffer(key_cache_fp16)
+                        offset:ds4_gpu_tensor_offset(key_cache_fp16) atIndex:2];
+                [enc setBuffer:ds4_gpu_tensor_buffer(value_cache_fp16)
+                        offset:ds4_gpu_tensor_offset(value_cache_fp16) atIndex:3];
+                [enc setBuffer:ds4_gpu_tensor_buffer(new_key_f32)
+                        offset:ds4_gpu_tensor_offset(new_key_f32) atIndex:4];
+                [enc setBuffer:ds4_gpu_tensor_buffer(new_value_f32)
+                        offset:ds4_gpu_tensor_offset(new_value_f32) atIndex:5];
+                [enc setBuffer:ds4_gpu_tensor_buffer(relative_bias)
+                        offset:ds4_gpu_tensor_offset(relative_bias) atIndex:6];
+                [enc setBuffer:ds4_gpu_tensor_buffer(scratch)
+                        offset:ds4_gpu_tensor_offset(scratch) atIndex:7];
+                [enc setBytes:&base length:sizeof(base) atIndex:8];
+                [enc setBytes:&tiles length:sizeof(tiles) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(tiles, query_heads, rows)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                /* Serial encoders order dispatches; concurrent ones need
+                 * both RAW and WAR barriers for scratch reuse. */
+                if (enc.dispatchType == MTLDispatchTypeConcurrent)
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:merge];
+                [enc setBytes:&args length:sizeof(args) atIndex:0];
+                [enc setBuffer:ds4_gpu_tensor_buffer(scratch)
+                        offset:ds4_gpu_tensor_offset(scratch) atIndex:1];
+                [enc setBuffer:ds4_gpu_tensor_buffer(sink_logits)
+                        offset:ds4_gpu_tensor_offset(sink_logits) atIndex:2];
+                [enc setBuffer:ds4_gpu_tensor_buffer(out)
+                        offset:ds4_gpu_tensor_offset(out) atIndex:3];
+                [enc setBytes:&base length:sizeof(base) atIndex:4];
+                [enc setBytes:&tiles length:sizeof(tiles) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(query_heads, rows, 1)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (enc.dispatchType == MTLDispatchTypeConcurrent)
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        }
+        if (enc.dispatchType == MTLDispatchTypeConcurrent)
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned,
                                            "Inkling2 attention prefill")) return 0;

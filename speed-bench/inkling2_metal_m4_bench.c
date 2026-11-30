@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 enum {
@@ -62,6 +63,72 @@ static int run_case(const char *name, ds4_gpu_tensor *out,
     return 1;
 }
 
+/* Identical buffers and causal range, alternating the two paths. */
+static int run_prefill_ab(const ds4_gpu_tensor *keys,
+                          const ds4_gpu_tensor *values) {
+    enum { MAX_T = DS4_INKLING_GPU_MOE_MAX_TOKENS,
+           QW = QUERY_HEADS * HEAD_DIM, KW = KV_HEADS * HEAD_DIM };
+    static const uint32_t counts[] = {2048u, CONTEXT, CONTEXT, CONTEXT, CONTEXT};
+    static const uint32_t chunks[] = {8u, 8u, 32u, 128u, 512u};
+    const char *env = "DS4_INKLING2_PREFILL_SPLIT_K";
+    const char *prior = getenv(env);
+    char *saved = prior ? strdup(prior) : NULL;
+    const uint64_t qbytes = (uint64_t)MAX_T * QW * sizeof(float);
+    const uint64_t kvbytes = (uint64_t)MAX_T * KW * sizeof(float);
+    const uint64_t bbytes = (uint64_t)MAX_T * QUERY_HEADS * SLIDING_WINDOW * sizeof(float);
+    const uint64_t sbytes = (uint64_t)MAX_T * QUERY_HEADS * sizeof(float);
+    float *host = calloc(1, (size_t)bbytes);
+    ds4_gpu_tensor *q = NULL, *nk = NULL, *nv = NULL, *bias = NULL;
+    ds4_gpu_tensor *sink = NULL, *out = NULL;
+    int ok = host && (!prior || saved), changed = 0;
+    if (!ok) goto cleanup;
+    q = ds4_gpu_tensor_alloc(qbytes); nk = ds4_gpu_tensor_alloc(kvbytes);
+    nv = ds4_gpu_tensor_alloc(kvbytes); bias = ds4_gpu_tensor_alloc(bbytes);
+    sink = ds4_gpu_tensor_alloc(sbytes); out = ds4_gpu_tensor_alloc(qbytes);
+    ok = q && nk && nv && bias && sink && out &&
+        ds4_gpu_tensor_write(q, 0, host, qbytes) &&
+        ds4_gpu_tensor_write(nk, 0, host, kvbytes) &&
+        ds4_gpu_tensor_write(bias, 0, host, bbytes) &&
+        ds4_gpu_tensor_write(sink, 0, host, sbytes);
+    if (!ok) goto cleanup;
+    for (size_t i = 0; i < (size_t)MAX_T * KW; ++i) host[i] = 1.0f;
+    ok = ds4_gpu_tensor_write(nv, 0, host, kvbytes);
+    for (size_t c = 0; ok && c < sizeof(chunks) / sizeof(chunks[0]); ++c) {
+        const uint32_t old = counts[c], n = chunks[c];
+        if (n > MAX_T) continue;
+        double sum[2] = {0.0, 0.0};
+        /* Alternate order: one warmup, then three synchronous measurements. */
+        for (uint32_t run = 0; ok && run <= RUNS; ++run) {
+            for (uint32_t k = 0; ok && k < 2u; ++k) {
+                const uint32_t split = (run + k) % 2u;
+                ok = setenv(env, split ? "1" : "0", 1) == 0;
+                if (!ok) break;
+                changed = 1;
+                const double start = monotonic_ms();
+                ok = ds4_gpu_inkling2_attention_prefill_tensor(
+                    out, q, keys, values, nk, nv, bias, sink,
+                    QUERY_HEADS, KV_HEADS, HEAD_DIM, CONTEXT, old, n,
+                    0u, old, 0u, SLIDING_WINDOW);
+                const double ms = monotonic_ms() - start;
+                if (ok && run != 0u) {
+                    sum[split] += ms;
+                    fprintf(stderr, "Inkling2 prefill old=%u tokens=%u %s run %u: %.3f ms/chunk (%.3f ms/query)\n",
+                            old, n, split ? "split-K" : "baseline", run, ms, ms / n);
+                }
+            }
+        }
+        if (ok && sum[1] > 0.0)
+            fprintf(stderr, "Inkling2 prefill A/B old=%u tokens=%u baseline=%.3f split-K=%.3f ms/chunk speedup=%.3fx\n",
+                    old, n, sum[0] / RUNS, sum[1] / RUNS, sum[0] / sum[1]);
+    }
+cleanup:
+    if (changed && (saved ? setenv(env, saved, 1) : unsetenv(env))) ok = 0;
+    free(saved); free(host);
+    ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(nk); ds4_gpu_tensor_free(nv);
+    ds4_gpu_tensor_free(bias); ds4_gpu_tensor_free(sink); ds4_gpu_tensor_free(out);
+    return ok;
+}
+
 int main(void) {
     const uint64_t kv_width = (uint64_t)KV_HEADS * HEAD_DIM;
     const uint64_t kv_elements = (uint64_t)CONTEXT * kv_width;
@@ -110,6 +177,7 @@ int main(void) {
                       SLIDING_WINDOW) &&
              run_case("full-8192", out, query, keys, values, bias, sinks,
                       CONTEXT, CONTEXT, 0, CONTEXT - 1u, 0);
+        if (ok) ok = run_prefill_ab(keys, values);
     }
     if (!ok) fprintf(stderr, "Inkling2 M4 attention benchmark failed\n");
     ds4_gpu_tensor_free(query);
