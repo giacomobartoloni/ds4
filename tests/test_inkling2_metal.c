@@ -2421,79 +2421,167 @@ static int test_attention_and_shortconv(void) {
 }
 
 
-/* Compare split-K global attention with the serial kernel forced to use a
- * sliding window large enough to cover the exact same absolute key range. */
+/* Compare split-K global attention against the serial decoder using the same
+ * ring-buffer contents and absolute positions. */
 static int test_attention_splitk_long(void) {
-    enum { QH = 4, KVH = 2, DIM = 128, EXTENT = 16,
-           CAPACITY = 2301, COUNT = 2057 };
-    const uint64_t oldest = 1024u;
-    const uint64_t last = oldest + COUNT - 1u;
-    const size_t n = (size_t)CAPACITY * KVH * DIM;
-    uint16_t *keys = calloc(n, sizeof(*keys));
-    uint16_t *values = calloc(n, sizeof(*values));
+    enum { QH = 8, KVH = 2, DIM = 128, EXTENT = 32, CAPACITY = 8192,
+           MODES = 6, LENGTHS = 9 };
+    static const uint32_t lengths[LENGTHS] = {
+        1u, 1023u, 1024u, 1025u, 2047u, 2048u, 2049u, 4096u, 8192u
+    };
+    const size_t kv_elements = (size_t)CAPACITY * KVH * DIM;
+    uint16_t *keys = calloc(kv_elements, sizeof(*keys));
+    uint16_t *values = calloc(kv_elements, sizeof(*values));
     float query[QH * DIM], biases[QH * EXTENT];
-    const float sinks[QH] = { 0.25f, -0.5f, 0.75f, -0.125f };
+    float positive_sinks[QH], negative_sinks[QH];
     float reference[QH * DIM], actual[QH * DIM];
+    ds4_gpu_tensor *tq = NULL, *tk = NULL, *tv = NULL, *tb = NULL;
+    ds4_gpu_tensor *tpos = NULL, *tneg = NULL, *tr = NULL, *to = NULL;
     int ok = keys && values;
-    if (!ok) goto done;
+    if (!ok) goto cleanup;
 
-    for (uint32_t t = 0; t < COUNT; ++t) {
-        const uint32_t ring = (uint32_t)((oldest + t) % CAPACITY);
-        for (uint32_t h = 0; h < KVH; ++h) {
-            for (uint32_t d = 0; d < DIM; ++d) {
-                const size_t at = ((size_t)ring * KVH + h) * DIM + d;
-                const uint32_t code = (t + 3u * h + 7u * d) % 4u;
-                keys[at] = code == 0u ? 0x3800u :
-                    code == 1u ? 0xb800u : code == 2u ? 0x3400u : 0xbc00u;
-                values[at] = code == 0u ? 0x3c00u :
-                    code == 1u ? 0xbc00u : code == 2u ? 0x3800u : 0xb800u;
-            }
-        }
+    for (uint32_t h = 0; h < QH; ++h) {
+        positive_sinks[h] = 3.0f + (float)h * 0.25f;
+        negative_sinks[h] = -3.0f - (float)h * 0.25f;
     }
-    for (uint32_t i = 0; i < QH * DIM; ++i)
-        query[i] = (float)((int)(i % 17u) - 8) / 23.0f;
     for (uint32_t i = 0; i < QH * EXTENT; ++i)
         biases[i] = (float)((int)(i % 11u) - 5) / 17.0f;
 
-    ds4_gpu_tensor *tq = upload(query, sizeof(query));
-    ds4_gpu_tensor *tk = upload(keys, n * sizeof(*keys));
-    ds4_gpu_tensor *tv = upload(values, n * sizeof(*values));
-    ds4_gpu_tensor *tb = upload(biases, sizeof(biases));
-    ds4_gpu_tensor *ts = upload(sinks, sizeof(sinks));
-    ds4_gpu_tensor *tr = ds4_gpu_tensor_alloc(sizeof(reference));
-    ds4_gpu_tensor *to = ds4_gpu_tensor_alloc(sizeof(actual));
-    ok = tq && tk && tv && tb && ts && tr && to;
-    for (uint32_t mode = 0; ok && mode < 2u; ++mode) {
-        const ds4_gpu_tensor *bias = mode == 0u ? tb : NULL;
-        const ds4_gpu_tensor *sink = mode == 0u ? ts : NULL;
-        const uint32_t extent = mode == 0u ? EXTENT : 0u;
-        /* Sliding COUNT+1 has the same key range as global attention
-         * and takes the unmodified serial decoder kernel. */
-        ok = ds4_gpu_inkling2_attention_decode_tensor(
-                tr, tq, tk, tv, bias, sink, QH, KVH, DIM,
-                CAPACITY, COUNT, oldest, last, COUNT + 1u, extent) &&
-            ds4_gpu_inkling2_attention_decode_tensor(
-                to, tq, tk, tv, bias, sink, QH, KVH, DIM,
-                CAPACITY, COUNT, oldest, last, 0u, extent) &&
-            ds4_gpu_tensor_read(tr, 0, reference, sizeof(reference)) &&
-            ds4_gpu_tensor_read(to, 0, actual, sizeof(actual));
-        for (uint32_t i = 0; ok && i < QH * DIM; ++i) {
-            if (!near_record(actual[i], reference[i], 8e-5f,
-                             &g_m4_full_attention_max_error)) {
-                fprintf(stderr, "Inkling2 split-K mismatch mode=%u i=%u: %.8g vs %.8g\n",
-                        mode, i, actual[i], reference[i]);
-                ok = 0;
+    tq = ds4_gpu_tensor_alloc(sizeof(query));
+    tk = ds4_gpu_tensor_alloc(kv_elements * sizeof(*keys));
+    tv = ds4_gpu_tensor_alloc(kv_elements * sizeof(*values));
+    tb = upload(biases, sizeof(biases));
+    tpos = upload(positive_sinks, sizeof(positive_sinks));
+    tneg = upload(negative_sinks, sizeof(negative_sinks));
+    tr = ds4_gpu_tensor_alloc(sizeof(reference));
+    to = ds4_gpu_tensor_alloc(sizeof(actual));
+    ok = tq && tk && tv && tb && tpos && tneg && tr && to;
+
+    for (uint32_t case_index = 0; ok && case_index < LENGTHS + 2u;
+         ++case_index) {
+        const int stress = case_index == LENGTHS;
+        const int near_max_position = case_index == LENGTHS + 1u;
+        const uint32_t count = stress ? 4096u :
+            near_max_position ? 2049u : lengths[case_index];
+        const uint64_t oldest = near_max_position
+            ? UINT64_MAX - count : CAPACITY - 2u;
+        const uint64_t last = oldest + count - 1u;
+        for (uint32_t t = 0; t < count; ++t) {
+            const uint32_t ring = (uint32_t)((oldest + t) % CAPACITY);
+            for (uint32_t h = 0; h < KVH; ++h) {
+                for (uint32_t d = 0; d < DIM; ++d) {
+                    const size_t at = ((size_t)ring * KVH + h) * DIM + d;
+                    if (near_max_position) {
+                        keys[at] = t + 1u == count ? 0x3c00u : 0xbc00u;
+                        values[at] = t + 1u == count ? 0x3c00u : 0xbc00u;
+                    } else if (stress) {
+                        keys[at] = ((t + h) & 1u) ? 0x3c00u : 0xbc00u;
+                        values[at] = ((t + h + d) & 1u) ? 0x3c00u : 0xbc00u;
+                    } else {
+                        const uint32_t code = (t + 3u * h + 7u * d) % 4u;
+                        keys[at] = code == 0u ? 0x3800u :
+                            code == 1u ? 0xb800u :
+                            code == 2u ? 0x3400u : 0xbc00u;
+                        values[at] = code == 0u ? 0x3c00u :
+                            code == 1u ? 0xbc00u :
+                            code == 2u ? 0x3800u : 0xb800u;
+                    }
+                }
             }
         }
+        for (uint32_t h = 0; h < QH; ++h) {
+            for (uint32_t d = 0; d < DIM; ++d) {
+                const uint32_t at = h * DIM + d;
+                query[at] = stress ? ((h & 1u) ? -12.0f : 12.0f)
+                    : near_max_position ? 12.0f
+                    : (float)((int)((h * 7u + d * 3u) % 23u) - 11) / 37.0f;
+            }
+        }
+        ok = ds4_gpu_tensor_write(tq, 0, query, sizeof(query)) &&
+            ds4_gpu_tensor_write(tk, 0, keys, kv_elements * sizeof(*keys)) &&
+            ds4_gpu_tensor_write(tv, 0, values,
+                                 kv_elements * sizeof(*values));
+        double case_abs_sum = 0.0, case_sq_sum = 0.0;
+        float case_max_abs = 0.0f;
+        size_t case_worst = 0u;
+        uint32_t case_worst_mode = 0u;
+        float case_worst_actual = 0.0f, case_worst_reference = 0.0f;
+
+        for (uint32_t mode = 0; ok && mode < MODES; ++mode) {
+            const int has_bias = mode < 3u;
+            const uint32_t sink_mode = mode % 3u;
+            const ds4_gpu_tensor *bias = has_bias ? tb : NULL;
+            const ds4_gpu_tensor *sink = sink_mode == 0u ? tpos :
+                sink_mode == 1u ? tneg : NULL;
+            const uint32_t extent = has_bias ? EXTENT : 0u;
+            /* A nonzero sliding window selects the original serial kernel but
+             * retains exactly the same causal key range. */
+            ok = ds4_gpu_inkling2_attention_decode_tensor(
+                    tr, tq, tk, tv, bias, sink, QH, KVH, DIM,
+                    CAPACITY, count, oldest, last, count + 1u, extent) &&
+                ds4_gpu_inkling2_attention_decode_tensor(
+                    to, tq, tk, tv, bias, sink, QH, KVH, DIM,
+                    CAPACITY, count, oldest, last, 0u, extent) &&
+                ds4_gpu_tensor_read(tr, 0, reference, sizeof(reference)) &&
+                ds4_gpu_tensor_read(to, 0, actual, sizeof(actual));
+            for (uint32_t i = 0; ok && i < QH * DIM; ++i) {
+                if (!isfinite(actual[i]) || !isfinite(reference[i])) {
+                    fprintf(stderr,
+                            "Inkling2 attention nonfinite count=%u mode=%u index=%u\n",
+                            count, mode, i);
+                    ok = 0;
+                    break;
+                }
+                const double error = fabs((double)actual[i] - reference[i]);
+                if (mode == 0u && i == 0u) {
+                    case_worst_actual = actual[i];
+                    case_worst_reference = reference[i];
+                }
+                case_abs_sum += error;
+                case_sq_sum += error * error;
+                if (error > case_max_abs) {
+                    case_max_abs = (float)error;
+                    case_worst = i;
+                    case_worst_mode = mode;
+                    case_worst_actual = actual[i];
+                    case_worst_reference = reference[i];
+                }
+                if (error > 8e-5) {
+                    fprintf(stderr,
+                            "Inkling2 split-K mismatch count=%u mode=%u index=%u: "
+                            "%.9g vs %.9g (abs %.9g)\n",
+                            count, mode, i, actual[i], reference[i], error);
+                    ok = 0;
+                }
+            }
+        }
+        if (ok) {
+            const double elements = (double)QH * DIM * MODES;
+            const double mean_abs = case_abs_sum / elements;
+            const double rmse = sqrt(case_sq_sum / elements);
+            if (case_max_abs > g_m4_full_attention_max_error)
+                g_m4_full_attention_max_error = case_max_abs;
+            fprintf(stderr,
+                    "Inkling2 attention parity count=%u%s max_abs=%.9g "
+                    "mean_abs=%.9g rmse=%.9g worst_mode=%u head=%zu "
+                    "actual=%.9g reference=%.9g\n",
+                    count, stress ? " high-logit" :
+                        near_max_position ? " near-max-position" : "",
+                    case_max_abs,
+                    mean_abs, rmse, case_worst_mode, case_worst / DIM,
+                    case_worst_actual, case_worst_reference);
+        }
     }
+
+cleanup:
     ds4_gpu_tensor_free(tq);
     ds4_gpu_tensor_free(tk);
     ds4_gpu_tensor_free(tv);
     ds4_gpu_tensor_free(tb);
-    ds4_gpu_tensor_free(ts);
+    ds4_gpu_tensor_free(tpos);
+    ds4_gpu_tensor_free(tneg);
     ds4_gpu_tensor_free(tr);
     ds4_gpu_tensor_free(to);
-done:
     free(keys);
     free(values);
     return ok;

@@ -1082,10 +1082,11 @@ kernel void kernel_inkling2_attention_split_partial(
         constant uint &tile_count [[buffer(6)]],
         uint2 group [[threadgroup_position_in_grid]],
         uint lane [[thread_index_in_threadgroup]],
-        uint lanes [[threads_per_threadgroup]]) {
+        uint2 group_size [[threads_per_threadgroup]]) {
     const uint tile = group.x;
     const uint head = group.y;
     if (tile >= tile_count || head >= args.query_heads) return;
+    const uint lanes = group_size.x;
     threadgroup float dot_parts[128];
     threadgroup float value_parts[128];
     threadgroup float maximum;
@@ -1095,9 +1096,11 @@ kernel void kernel_inkling2_attention_split_partial(
 
     const uint kv_head = head / (args.query_heads / args.kv_heads);
     const device float *q = query + (ulong)head * args.head_dim;
-    const ulong start = args.oldest_position + (ulong)tile * 256ul;
-    const ulong end = min(min(start + 256ul,
-                              args.oldest_position + (ulong)args.count),
+    const ulong tile_offset = (ulong)tile * 256ul;
+    const ulong tile_end_offset = min(tile_offset + 256ul,
+                                      (ulong)args.count);
+    const ulong start = args.oldest_position + tile_offset;
+    const ulong end = min(args.oldest_position + tile_end_offset,
                           args.query_position + 1ul);
     const float qk_scale = rsqrt((float)args.head_dim);
     value_parts[lane] = 0.0f;
