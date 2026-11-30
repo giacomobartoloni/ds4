@@ -324,3 +324,59 @@ The text-only prompt APIs render the model template's role markers and content b
 `make test-inkling2-tokenizer` checks GPT4O splitting for mixed/all-uppercase words, ASCII case boundaries around Unicode letters (`AéB`), contractions, Unicode letters, number groups, punctuation spanning newline/slash, direct-word lookup, ranked-merge fallback, exact effort strings, numeric-effort de-duplication, rendered special-token recognition, text chat message order, and the generation prefix. The `AéB` regression follows the backtracking behavior in the pinned llama.cpp GPT4O expression. `make test-inkling2-gguf` also opens the synthetic descriptor fixture in inspect-only mode and checks loaded marker IDs. The server regression suite additionally checks `minimal`, `xhigh`, and decimal reasoning levels. `make`, `make cpu`, the Inkling focused targets, and `./ds4_test --server` pass after this change on the Apple M4.
 
 This milestone does not enable inference. The session API now owns the per-visit Metal state, but eval still fails explicitly until the graph connects embeddings, attention, routed experts, loop message banks, output projection, and sampling. The 17.6 GB model is not local, so no token stream, full-model numeric comparison, or end-to-end benchmark has been measured.
+
+## Split-K global-attention candidate (independent review branch)
+
+To address the serial per-key barrier loop at long context, the Metal decode
+attention wrapper now chooses a specialized two-pass split-K path when a
+full-attention visit has at least 2048 visible keys and head dimension is at
+most 128. Each threadgroup processes up to 256 keys and writes its stable
+FP32 softmax maximum, denominator and unnormalized weighted-value vector.
+A second dispatch combines tiles and incorporates the learned attention sink
+only once. Causal masking, absolute KV ring indices, GQA and the
+1024-distance relative bias use the same semantics as the original kernel.
+
+Short and sliding attention retain the original shader. Scratch is held by
+the Metal device and reused across visits; it is lazily sized from the cache
+capacity, avoiding allocations per token. With a 127000-token context,
+24 query heads and 128 dimensions, that adds roughly 6.1 MiB to the device
+working set (outside the Inkling session-state allocation estimate).
+The existing device cleanup releases it. Only the already-supported single
+resident Inkling session is in scope.
+
+The focused Metal test compares serial and split attention at 1, 1023,
+1024, 1025, 2047, 2048, 2049, 4096 and 8192 keys, using eight query heads,
+two KV heads, wrapped absolute cache positions, relative bias and positive,
+negative or absent sinks. It includes high-logit and near-UINT64_MAX
+positions. The serial path is forced by a covering sliding window with the
+identical valid key set.
+
+**Measured validation (Apple M4, 32 GiB):** a clean rebuild and
+`make test-inkling2-metal` passed on the rebased branch (0464d8f);
+maximum split-K error was 2.50712037e-6 against an 8e-5 tolerance.
+The existing prefill and expert operator regression tests also passed.
+The synthetic `make inkling2-metal-m4-bench` uses 24 query heads, 8 KV
+heads and 128 dimensions, two warmups and three runs of three synchronous
+operations. Results supplied from the M4 run:
+
+| Decode cache | Earlier cooperative baseline, ms/op | Split-K after rebase, ms/op |
+| --- | --- | --- |
+| SWA, 1024 rows | 3.161 / 2.789 / 2.608 | 2.802 / 2.310 / 2.033 |
+| Full attention, 8192 rows | 13.922 / 13.664 / 13.926 | 3.779 / 3.622 / 3.797 |
+
+Full-attention mean latency decreased from 13.837 to 3.733 ms/op
+(approximately 3.71x faster, 73.0% lower latency). The baseline is the
+previously documented historical measurement, not a simultaneous A/B run.
+SWA retains the existing kernel. These are isolated synthetic decode
+operator measurements, not end-to-end model throughput or prefill speed.
+
+Follow-up scratch hardening retains replaced buffers until pending work
+completes, including unretained-reference command buffers, and adds explicit
+ordering around attention in concurrent encoders. The new batch parity
+fixture uses the model's 24/8 head shape, 128 dimensions, relative extent
+1024, causal masking with future keys in the cache, scratch growth and
+reuse within one batch, and a dependent query. This follow-up has not yet
+been executed on the M4; rerun the focused test and benchmark (also with
+`DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1` for the focused test).
+Same-GGUF parity, long-context performance beyond 8192 keys, and end-to-end
+model throughput remain unverified.

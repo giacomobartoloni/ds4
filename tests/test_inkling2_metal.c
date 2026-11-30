@@ -2420,6 +2420,277 @@ static int test_attention_and_shortconv(void) {
     return ok;
 }
 
+
+/* Compare split-K global attention against the serial decoder using the same
+ * ring-buffer contents and absolute positions. */
+static int test_attention_splitk_long(void) {
+    enum { QH = 8, KVH = 2, DIM = 128, EXTENT = 32, CAPACITY = 8192,
+           MODES = 6, LENGTHS = 9 };
+    static const uint32_t lengths[LENGTHS] = {
+        1u, 1023u, 1024u, 1025u, 2047u, 2048u, 2049u, 4096u, 8192u
+    };
+    const size_t kv_elements = (size_t)CAPACITY * KVH * DIM;
+    uint16_t *keys = calloc(kv_elements, sizeof(*keys));
+    uint16_t *values = calloc(kv_elements, sizeof(*values));
+    float query[QH * DIM], biases[QH * EXTENT];
+    float positive_sinks[QH], negative_sinks[QH];
+    float reference[QH * DIM], actual[QH * DIM];
+    ds4_gpu_tensor *tq = NULL, *tk = NULL, *tv = NULL, *tb = NULL;
+    ds4_gpu_tensor *tpos = NULL, *tneg = NULL, *tr = NULL, *to = NULL;
+    int ok = keys && values;
+    if (!ok) goto cleanup;
+
+    for (uint32_t h = 0; h < QH; ++h) {
+        positive_sinks[h] = 3.0f + (float)h * 0.25f;
+        negative_sinks[h] = -3.0f - (float)h * 0.25f;
+    }
+    for (uint32_t i = 0; i < QH * EXTENT; ++i)
+        biases[i] = (float)((int)(i % 11u) - 5) / 17.0f;
+
+    tq = ds4_gpu_tensor_alloc(sizeof(query));
+    tk = ds4_gpu_tensor_alloc(kv_elements * sizeof(*keys));
+    tv = ds4_gpu_tensor_alloc(kv_elements * sizeof(*values));
+    tb = upload(biases, sizeof(biases));
+    tpos = upload(positive_sinks, sizeof(positive_sinks));
+    tneg = upload(negative_sinks, sizeof(negative_sinks));
+    tr = ds4_gpu_tensor_alloc(sizeof(reference));
+    to = ds4_gpu_tensor_alloc(sizeof(actual));
+    ok = tq && tk && tv && tb && tpos && tneg && tr && to;
+
+    for (uint32_t case_index = 0; ok && case_index < LENGTHS + 2u;
+         ++case_index) {
+        const int stress = case_index == LENGTHS;
+        const int near_max_position = case_index == LENGTHS + 1u;
+        const uint32_t count = stress ? 4096u :
+            near_max_position ? 2049u : lengths[case_index];
+        const uint64_t oldest = near_max_position
+            ? UINT64_MAX - count : CAPACITY - 2u;
+        const uint64_t last = oldest + count - 1u;
+        for (uint32_t t = 0; t < count; ++t) {
+            const uint32_t ring = (uint32_t)((oldest + t) % CAPACITY);
+            for (uint32_t h = 0; h < KVH; ++h) {
+                for (uint32_t d = 0; d < DIM; ++d) {
+                    const size_t at = ((size_t)ring * KVH + h) * DIM + d;
+                    if (near_max_position) {
+                        keys[at] = t + 1u == count ? 0x3c00u : 0xbc00u;
+                        values[at] = t + 1u == count ? 0x3c00u : 0xbc00u;
+                    } else if (stress) {
+                        keys[at] = ((t + h) & 1u) ? 0x3c00u : 0xbc00u;
+                        values[at] = ((t + h + d) & 1u) ? 0x3c00u : 0xbc00u;
+                    } else {
+                        const uint32_t code = (t + 3u * h + 7u * d) % 4u;
+                        keys[at] = code == 0u ? 0x3800u :
+                            code == 1u ? 0xb800u :
+                            code == 2u ? 0x3400u : 0xbc00u;
+                        values[at] = code == 0u ? 0x3c00u :
+                            code == 1u ? 0xbc00u :
+                            code == 2u ? 0x3800u : 0xb800u;
+                    }
+                }
+            }
+        }
+        for (uint32_t h = 0; h < QH; ++h) {
+            for (uint32_t d = 0; d < DIM; ++d) {
+                const uint32_t at = h * DIM + d;
+                query[at] = stress ? ((h & 1u) ? -12.0f : 12.0f)
+                    : near_max_position ? 12.0f
+                    : (float)((int)((h * 7u + d * 3u) % 23u) - 11) / 37.0f;
+            }
+        }
+        ok = ds4_gpu_tensor_write(tq, 0, query, sizeof(query)) &&
+            ds4_gpu_tensor_write(tk, 0, keys, kv_elements * sizeof(*keys)) &&
+            ds4_gpu_tensor_write(tv, 0, values,
+                                 kv_elements * sizeof(*values));
+        double case_abs_sum = 0.0, case_sq_sum = 0.0;
+        float case_max_abs = 0.0f;
+        size_t case_worst = 0u;
+        uint32_t case_worst_mode = 0u;
+        float case_worst_actual = 0.0f, case_worst_reference = 0.0f;
+
+        for (uint32_t mode = 0; ok && mode < MODES; ++mode) {
+            const int has_bias = mode < 3u;
+            const uint32_t sink_mode = mode % 3u;
+            const ds4_gpu_tensor *bias = has_bias ? tb : NULL;
+            const ds4_gpu_tensor *sink = sink_mode == 0u ? tpos :
+                sink_mode == 1u ? tneg : NULL;
+            const uint32_t extent = has_bias ? EXTENT : 0u;
+            /* A nonzero sliding window selects the original serial kernel but
+             * retains exactly the same causal key range. */
+            ok = ds4_gpu_inkling2_attention_decode_tensor(
+                    tr, tq, tk, tv, bias, sink, QH, KVH, DIM,
+                    CAPACITY, count, oldest, last, count + 1u, extent) &&
+                ds4_gpu_inkling2_attention_decode_tensor(
+                    to, tq, tk, tv, bias, sink, QH, KVH, DIM,
+                    CAPACITY, count, oldest, last, 0u, extent) &&
+                ds4_gpu_tensor_read(tr, 0, reference, sizeof(reference)) &&
+                ds4_gpu_tensor_read(to, 0, actual, sizeof(actual));
+            for (uint32_t i = 0; ok && i < QH * DIM; ++i) {
+                if (!isfinite(actual[i]) || !isfinite(reference[i])) {
+                    fprintf(stderr,
+                            "Inkling2 attention nonfinite count=%u mode=%u index=%u\n",
+                            count, mode, i);
+                    ok = 0;
+                    break;
+                }
+                const double error = fabs((double)actual[i] - reference[i]);
+                if (mode == 0u && i == 0u) {
+                    case_worst_actual = actual[i];
+                    case_worst_reference = reference[i];
+                }
+                case_abs_sum += error;
+                case_sq_sum += error * error;
+                if (error > case_max_abs) {
+                    case_max_abs = (float)error;
+                    case_worst = i;
+                    case_worst_mode = mode;
+                    case_worst_actual = actual[i];
+                    case_worst_reference = reference[i];
+                }
+                if (error > 8e-5) {
+                    fprintf(stderr,
+                            "Inkling2 split-K mismatch count=%u mode=%u index=%u: "
+                            "%.9g vs %.9g (abs %.9g)\n",
+                            count, mode, i, actual[i], reference[i], error);
+                    ok = 0;
+                }
+            }
+        }
+        if (ok) {
+            const double elements = (double)QH * DIM * MODES;
+            const double mean_abs = case_abs_sum / elements;
+            const double rmse = sqrt(case_sq_sum / elements);
+            if (case_max_abs > g_m4_full_attention_max_error)
+                g_m4_full_attention_max_error = case_max_abs;
+            fprintf(stderr,
+                    "Inkling2 attention parity count=%u%s max_abs=%.9g "
+                    "mean_abs=%.9g rmse=%.9g worst_mode=%u head=%zu "
+                    "actual=%.9g reference=%.9g\n",
+                    count, stress ? " high-logit" :
+                        near_max_position ? " near-max-position" : "",
+                    case_max_abs,
+                    mean_abs, rmse, case_worst_mode, case_worst / DIM,
+                    case_worst_actual, case_worst_reference);
+        }
+    }
+
+cleanup:
+    ds4_gpu_tensor_free(tq);
+    ds4_gpu_tensor_free(tk);
+    ds4_gpu_tensor_free(tv);
+    ds4_gpu_tensor_free(tb);
+    ds4_gpu_tensor_free(tpos);
+    ds4_gpu_tensor_free(tneg);
+    ds4_gpu_tensor_free(tr);
+    ds4_gpu_tensor_free(to);
+    free(keys);
+    free(values);
+    return ok;
+}
+
+/* Exercise scratch growth and reuse before command-buffer completion, at
+ * the model's real GQA shape. Serial references also cover causal masking
+ * with future keys present and a dependent query consuming an earlier output. */
+static int test_attention_splitk_batch(void) {
+    enum { QH = 24, KVH = 8, DIM = 128, CAPACITY = 8192,
+           EXTENT = 1024, N = QH * DIM };
+    const size_t elements = (size_t)CAPACITY * KVH * DIM;
+    const size_t bytes = elements * sizeof(uint16_t);
+    uint16_t *keys = malloc(bytes), *values = malloc(bytes);
+    float *bias = malloc((size_t)QH * EXTENT * sizeof(float));
+    float query[N], sink[QH], expected[N], actual[N];
+    ds4_gpu_tensor *tk = NULL, *tv = NULL, *tq = NULL, *tb = NULL, *ts = NULL;
+    ds4_gpu_tensor *refs[3] = {NULL}, *outs[3] = {NULL};
+    int ok = 1, batch_open = 0;
+    float max_error = 0.0f;
+
+    CHECK(keys && values && bias);
+    for (size_t i = 0; i < elements; ++i) {
+        static const uint16_t k[] = {0x3800u, 0xbc00u, 0x3400u, 0x3c00u};
+        static const uint16_t v[] = {0xbc00u, 0x3800u, 0x3c00u, 0xb800u};
+        const size_t row = i / (KVH * DIM);
+        keys[i] = k[(i + row / 7u + row / 257u) % 4u];
+        values[i] = v[(i / 3u + row / 11u + row / 251u) % 4u];
+    }
+    for (uint32_t i = 0; i < N; ++i)
+        query[i] = (float)((int)(i % 31u) - 15) / 11.0f;
+    for (uint32_t i = 0; i < QH * EXTENT; ++i)
+        bias[i] = (float)((int)(i % 13u) - 6) / 17.0f;
+    for (uint32_t i = 0; i < QH; ++i)
+        sink[i] = (float)((int)i - 12) / 4.0f;
+
+    tk = upload(keys, bytes);
+    tv = upload(values, bytes);
+    tq = upload(query, sizeof(query));
+    tb = upload(bias, (size_t)QH * EXTENT * sizeof(float));
+    ts = upload(sink, sizeof(sink));
+    CHECK(tk && tv && tq && tb && ts);
+    for (uint32_t i = 0; i < 3u; ++i) {
+        refs[i] = ds4_gpu_tensor_alloc(sizeof(expected));
+        outs[i] = ds4_gpu_tensor_alloc(sizeof(actual));
+        CHECK(refs[i] && outs[i]);
+    }
+
+    /* A covering sliding window forces serial attention. The first and third
+     * calls deliberately have more cached keys than their causal query sees. */
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        refs[0], tq, tk, tv, tb, ts, QH, KVH, DIM, 4096u, 4096u,
+        0u, 2048u, 4096u, EXTENT));
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        refs[1], tq, tk, tv, tb, NULL, QH, KVH, DIM, CAPACITY, CAPACITY,
+        0u, 8191u, CAPACITY, EXTENT));
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        refs[2], refs[0], tk, tv, tb, ts, QH, KVH, DIM, CAPACITY, 4096u,
+        0u, 3072u, 4096u, EXTENT));
+
+    CHECK(ds4_gpu_begin_commands());
+    batch_open = 1;
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        outs[0], tq, tk, tv, tb, ts, QH, KVH, DIM, 4096u, 4096u,
+        0u, 2048u, 0u, EXTENT));
+    /* The larger capacity forces scratch growth while the first dispatch
+     * still references the previous allocation. */
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        outs[1], tq, tk, tv, tb, NULL, QH, KVH, DIM, CAPACITY, CAPACITY,
+        0u, 8191u, 0u, EXTENT));
+    /* Reuse the new scratch immediately and consume the first GPU output. */
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        outs[2], outs[0], tk, tv, tb, ts, QH, KVH, DIM, CAPACITY, 4096u,
+        0u, 3072u, 0u, EXTENT));
+    batch_open = 0;
+    CHECK(ds4_gpu_end_commands());
+
+    for (uint32_t i = 0; i < 3u; ++i) {
+        CHECK(ds4_gpu_tensor_read(refs[i], 0, expected, sizeof(expected)));
+        CHECK(ds4_gpu_tensor_read(outs[i], 0, actual, sizeof(actual)));
+        for (uint32_t j = 0; j < N; ++j) {
+            if (!near_record(actual[j], expected[j], 8e-5f, &max_error)) {
+                fprintf(stderr, "Inkling2 split-K batch mismatch call=%u index=%u: %.9g vs %.9g\n",
+                        i, j, actual[j], expected[j]);
+                ok = 0;
+                goto cleanup;
+            }
+        }
+    }
+    fprintf(stderr, "Inkling2 split-K batch parity (24/8 heads, 128 dim): max_abs=%.9g\n",
+            max_error);
+
+cleanup:
+    if (batch_open && !ds4_gpu_end_commands()) ok = 0;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        ds4_gpu_tensor_free(refs[i]);
+        ds4_gpu_tensor_free(outs[i]);
+    }
+    ds4_gpu_tensor_free(tk);
+    ds4_gpu_tensor_free(tv);
+    ds4_gpu_tensor_free(tq);
+    ds4_gpu_tensor_free(tb);
+    ds4_gpu_tensor_free(ts);
+    free(keys);
+    free(values);
+    free(bias);
+    return ok;
+}
+
 int main(void) {
     int ok = 1;
     if (!ds4_gpu_init()) {
@@ -2448,6 +2719,8 @@ int main(void) {
     CHECK(test_attention_output_gate());
     CHECK(test_attention_prefill_matches_decode());
     CHECK(test_attention_and_shortconv());
+    CHECK(test_attention_splitk_long());
+    CHECK(test_attention_splitk_batch());
     CHECK(test_loop_mix_and_control_metal());
     CHECK(test_gpu_context_owns_independent_visit_state());
     fprintf(stderr,
