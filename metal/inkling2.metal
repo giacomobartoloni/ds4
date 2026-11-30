@@ -1308,6 +1308,115 @@ kernel void kernel_inkling2_attention_prefill(
     }
 }
 
+/* Four query rows for one head share a 16-key FP16 K/V tile. Each SIMD
+ * group owns one query and four dimensions per lane. The tile is loaded
+ * cooperatively; inactive tail rows still participate in both barriers.
+ * Use offsets from oldest_position for causal/window bounds so the last
+ * legal absolute position does not overflow when rounding a tile. */
+kernel void kernel_inkling2_attention_prefill_tiled(
+        constant ds4_metal_args_inkling2_attention_prefill &args [[buffer(0)]],
+        device const float *query [[buffer(1)]],
+        device const half *key_cache [[buffer(2)]],
+        device const half *value_cache [[buffer(3)]],
+        device const float *new_key [[buffer(4)]],
+        device const float *new_value [[buffer(5)]],
+        device const float *relative_bias [[buffer(6)]],
+        device const float *sink_logits [[buffer(7)]],
+        device float *out [[buffer(8)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint TILE = 16u;
+    constexpr uint DIM = 128u;
+    const uint head = group.x;
+    const uint token_base = group.y * 4u;
+    const uint token = token_base + simd_group;
+    const bool active = token < args.n_tokens;
+    const uint kv_head = head / (args.query_heads / args.kv_heads);
+    const ulong first_visible = (ulong)args.old_count + token_base + 1ul;
+    const ulong visible = (ulong)args.old_count + token + 1ul;
+    const ulong last_visible = (ulong)args.old_count +
+        min(token_base + 4u, args.n_tokens);
+    const ulong first_key = args.sliding_window != 0u &&
+                            first_visible > args.sliding_window
+        ? first_visible - args.sliding_window : 0ul;
+    const ulong query_start = args.sliding_window != 0u &&
+                              visible > args.sliding_window
+        ? visible - args.sliding_window : 0ul;
+    const ulong query_row = (ulong)token * args.query_heads + head;
+    const float scale = rsqrt((float)DIM);
+
+    threadgroup half tile_k[TILE * DIM];
+    threadgroup half tile_v[TILE * DIM];
+    float4 q = float4(0.0f);
+    float4 acc = float4(0.0f);
+    float maximum = -FLT_MAX;
+    float denominator = 0.0f;
+    if (active) {
+        for (uint d = 0u; d < 4u; ++d)
+            q[d] = query[query_row * DIM + lane + d * 32u];
+        if (args.has_sink) {
+            maximum = sink_logits[query_row];
+            denominator = 1.0f;
+        }
+    }
+
+    for (ulong base = first_key; base < last_visible; base += TILE) {
+        const uint count = (uint)min((ulong)TILE, last_visible - base);
+        // All 128 threads load one dimension from each valid key/value row.
+        for (uint k = 0u; k < count; ++k) {
+            const ulong offset = base + k;
+            const ulong position = args.oldest_position + offset;
+            const uint index = k * DIM + tid;
+            if (offset >= args.old_count) {
+                const ulong row = ((offset - args.old_count) * args.kv_heads +
+                                   kv_head) * DIM;
+                tile_k[index] = half(new_key[row + tid]);
+                tile_v[index] = half(new_value[row + tid]);
+            } else {
+                const ulong row = ((position % args.capacity) * args.kv_heads +
+                                   kv_head) * DIM;
+                tile_k[index] = key_cache[row + tid];
+                tile_v[index] = value_cache[row + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint k = 0u; k < count; ++k) {
+                const ulong offset = base + k;
+                if (offset < query_start || offset >= visible) continue;
+                float dot = 0.0f;
+                float4 value;
+                for (uint d = 0u; d < 4u; ++d) {
+                    const uint index = k * DIM + lane + d * 32u;
+                    dot += q[d] * float(tile_k[index]);
+                    value[d] = float(tile_v[index]);
+                }
+                dot = simd_sum(dot);
+                const ulong distance = visible - 1ul - offset;
+                const float bias = args.relative_extent != 0u &&
+                                   distance < args.relative_extent
+                    ? relative_bias[query_row * args.relative_extent + distance] : 0.0f;
+                const float logit = dot * scale + bias;
+                const float next_maximum = max(maximum, logit);
+                const float old_scale = denominator == 0.0f
+                    ? 0.0f : exp(maximum - next_maximum);
+                const float new_scale = exp(logit - next_maximum);
+                denominator = denominator * old_scale + new_scale;
+                maximum = next_maximum;
+                acc = acc * old_scale + value * new_scale;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        for (uint d = 0u; d < 4u; ++d)
+            out[query_row * DIM + lane + d * 32u] =
+                denominator > 0.0f ? acc[d] / denominator : 0.0f;
+    }
+}
+
 /* Experimental split-K prefill: separate old FP16 and new FP32 rows,
  * with the same FP16 rounding as the original prefill kernel. */
 kernel void kernel_inkling2_attention_prefill_split_partial(

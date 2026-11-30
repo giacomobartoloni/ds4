@@ -463,3 +463,48 @@ build-time allocation limit. The focused Metal test exercises exact layout,
 a small context, final row, and worst-case synthetic route-map bucket as
 well as distributed routing. Run the default and 32-token clean builds;
 Apple Metal and real-model performance are not yet validated for this change.
+
+
+## Query-tiled prefill attention (experimental)
+
+The native 24/8-head, 128-dimension prefill can explicitly select
+`DS4_INKLING2_PREFILL_TILED=1`. The default dispatch is unchanged: the M4
+small-batch split-K policy and the baseline remain in place. An explicit
+enabled split-K request takes precedence over tiling. The presence of
+`DS4_METAL_DISABLE_INKLING2_PREFILL_TILED` disables the tiled path, following
+the existing Metal rollback convention. Unsupported shapes or SIMD widths
+retain the baseline/existing dispatch; a missing explicitly requested
+pipeline is an error rather than a silent benchmark substitution.
+
+One 128-thread threadgroup processes up to four adjacent query rows for
+one head. Four 32-lane SIMD groups independently maintain FP32 online
+softmax state, sharing 16 FP16 K/V rows (8 KiB threadgroup storage).
+The old FP16 ring and new FP32 chunk use the same FP16 conversion as the
+existing prefill. Per-query causal/window bounds and relative-bias
+distances are preserved; the optional sink contributes once per query.
+Inactive tail rows participate in tile barriers without accessing query
+or output memory. No extra persistent device allocation or public GPU
+API is required. Split-K and tiled are separate dispatch variants, not a
+combined tiled split-K kernel.
+
+The existing Metal A/B fixture compares tiled output with baseline at
+the same absolute tolerance (8e-5), exercises wraparound, empty old
+context, key and query tile boundaries, sliding windows, near-maximum
+positions, optional bias/sink, batched dispatch and rollback. The M4
+benchmark rotates baseline, split-K (when eligible) and tiled on the
+same tensors; kernel counters check the selected path during warmup.
+
+```sh
+make clean
+make test-inkling2-metal test-inkling2-session
+DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1 make test-inkling2-metal
+DS4_INKLING2_PREFILL_TILED=1 make test-inkling2-session
+make inkling2-metal-m4-bench
+make clean
+make INKLING2_MAX_BATCH=32 test-inkling2-metal test-inkling2-session
+```
+
+The tiled variant is not yet validated on Apple hardware. Do not enable
+automatic selection before numerical parity and same-input M4 timings
+are available. These synthetic operator timings do not establish GGUF
+parity or end-to-end throughput.
