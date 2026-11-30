@@ -504,7 +504,31 @@ make clean
 make INKLING2_MAX_BATCH=32 test-inkling2-metal test-inkling2-session
 ```
 
-The tiled variant is not yet validated on Apple hardware. Do not enable
-automatic selection before numerical parity and same-input M4 timings
-are available. These synthetic operator timings do not establish GGUF
-parity or end-to-end throughput.
+M4 validation of the initial tiled kernel at 3b70df1 passed the focused
+operator and synthetic session tests (default and 32-token builds, normal
+and unretained command buffers). Maximum tiled absolute operator error
+was 2.47359276e-6 against the 8e-5 tolerance. Synthetic attention speedups
+were 1.289–6.201x versus baseline and 4.346–5.669x versus split-K.
+
+The same Inkling-2-Mini IQ4_NL GGUF, 2048 raw prompt tokens from
+`speed-bench/promessi_sposi.txt`, context allocation 8225, 32 teacher-forced
+decode tokens, and A/B/B/A runs measured 54.76/55.16 tokens/s with the
+previous policy and 151.87/150.85 tokens/s with tiled (2.75x mean prefill
+speedup). Decode was 4.64/4.53 and 4.51/4.64 tokens/s respectively.
+Both paths reproduced their own frontier logits exactly, but the
+cross-path maximum absolute error was 0.67621088 (RMSE 0.137478025);
+argmax 11 and top-10 membership agreed. This is not numerical parity.
+
+The follow-up tiled kernel folds products in the same descending-stride
+order as baseline (64, 32, then the five SIMD shuffles), keeps one lane's
+online softmax state, and uses the baseline scalar value update. The
+focused test now reports bitwise differences as well as absolute error.
+Compiler contraction/reassociation may still differ; matching the
+source-level tree does not guarantee bitwise equivalence. Rerun Metal
+tests and the same GGUF A/B before any automatic policy or merge.
+
+The multi-frontier benchmark with generation also exposed an independent
+Inkling payload issue: the generic KV snapshot restore fails with
+`KV checkpoint raw ring layout does not match current context` even with
+tiled disabled. Use one frontier (`--ctx-start` equal to `--ctx-max`) or
+`--gen-tokens 0` for prefill-only sweeps until the snapshot path is fixed.

@@ -1345,7 +1345,7 @@ kernel void kernel_inkling2_attention_prefill_tiled(
                               visible > args.sliding_window
         ? visible - args.sliding_window : 0ul;
     const ulong query_row = (ulong)token * args.query_heads + head;
-    const float scale = rsqrt((float)DIM);
+    const float scale = rsqrt((float)args.head_dim);
 
     threadgroup half tile_k[TILE * DIM];
     threadgroup half tile_v[TILE * DIM];
@@ -1356,7 +1356,7 @@ kernel void kernel_inkling2_attention_prefill_tiled(
     if (active) {
         for (uint d = 0u; d < 4u; ++d)
             q[d] = query[query_row * DIM + lane + d * 32u];
-        if (args.has_sink) {
+        if (lane == 0u && args.has_sink) {
             maximum = sink_logits[query_row];
             denominator = 1.0f;
         }
@@ -1386,31 +1386,48 @@ kernel void kernel_inkling2_attention_prefill_tiled(
             for (uint k = 0u; k < count; ++k) {
                 const ulong offset = base + k;
                 if (offset < query_start || offset >= visible) continue;
-                float dot = 0.0f;
-                float4 value;
-                for (uint d = 0u; d < 4u; ++d) {
-                    const uint index = k * DIM + lane + d * 32u;
-                    dot += q[d] * float(tile_k[index]);
-                    value[d] = float(tile_v[index]);
+                // Match the baseline 128-lane descending-stride tree:
+                // fold strides 64 and 32 locally, then 16, 8, 4, 2, 1
+                // inside the SIMD group. A serial four-term sum followed
+                // by simd_sum changes rounding in the recurrent model.
+                const uint index = k * DIM + lane;
+                const float p0 = q[0] * float(tile_k[index]);
+                const float p1 = q[1] * float(tile_k[index + 32u]);
+                const float p2 = q[2] * float(tile_k[index + 64u]);
+                const float p3 = q[3] * float(tile_k[index + 96u]);
+                float dot = (p0 + p2) + (p1 + p3);
+                for (uint stride = 16u; stride > 0u; stride >>= 1u)
+                    dot += simd_shuffle_down(dot, ushort(stride));
+
+                // As in the baseline, one lane owns the online softmax
+                // state and broadcasts the scales to the value lanes.
+                float old_scale = 0.0f;
+                float new_scale = 0.0f;
+                if (lane == 0u) {
+                    const ulong distance = visible - 1ul - offset;
+                    const float bias = args.relative_extent != 0u &&
+                                       distance < args.relative_extent
+                        ? relative_bias[query_row * args.relative_extent + distance] : 0.0f;
+                    const float logit = dot * scale + bias;
+                    const float next_maximum = max(maximum, logit);
+                    old_scale = denominator == 0.0f
+                        ? 0.0f : exp(maximum - next_maximum);
+                    new_scale = exp(logit - next_maximum);
+                    denominator = denominator * old_scale + new_scale;
+                    maximum = next_maximum;
                 }
-                dot = simd_sum(dot);
-                const ulong distance = visible - 1ul - offset;
-                const float bias = args.relative_extent != 0u &&
-                                   distance < args.relative_extent
-                    ? relative_bias[query_row * args.relative_extent + distance] : 0.0f;
-                const float logit = dot * scale + bias;
-                const float next_maximum = max(maximum, logit);
-                const float old_scale = denominator == 0.0f
-                    ? 0.0f : exp(maximum - next_maximum);
-                const float new_scale = exp(logit - next_maximum);
-                denominator = denominator * old_scale + new_scale;
-                maximum = next_maximum;
-                acc = acc * old_scale + value * new_scale;
+                old_scale = simd_shuffle(old_scale, ushort(0));
+                new_scale = simd_shuffle(new_scale, ushort(0));
+                for (uint d = 0u; d < 4u; ++d) {
+                    const float value = float(tile_v[index + d * 32u]);
+                    acc[d] = acc[d] * old_scale + new_scale * value;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (active) {
+        denominator = simd_shuffle(denominator, ushort(0));
         for (uint d = 0u; d < 4u; ++d)
             out[query_row * DIM + lane + d * 32u] =
                 denominator > 0.0f ? acc[d] / denominator : 0.0f;

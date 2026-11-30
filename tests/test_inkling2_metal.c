@@ -2906,19 +2906,23 @@ static int test_attention_prefill_variants(void) {
         CHECK(ds4_gpu_test_kernel_runs(tiled_kernel) == tiled_before + 2u);
         CHECK(ds4_gpu_test_kernel_runs(baseline_kernel) == base_before);
         max_error = 0.0f;
+        size_t different_bits = 0u;
         for (unsigned i = 0; i < 2; ++i) {
             CHECK(ds4_gpu_tensor_read(tr[i], 0, expected, count * sizeof(float)));
             CHECK(ds4_gpu_tensor_read(to[i], 0, actual, count * sizeof(float)));
-            for (size_t k = 0; k < count; ++k)
+            for (size_t k = 0; k < count; ++k) {
+                if (memcmp(&actual[k], &expected[k], sizeof(float)) != 0)
+                    ++different_bits;
                 if (!near_record(actual[k], expected[k], 8e-5f, &max_error)) {
                     fprintf(stderr, "Inkling2 tiled prefill mismatch old=%u tokens=%u sink=%u index=%zu: %.9g vs %.9g\n",
                             old, n, i == 0u, k, actual[k], expected[k]);
                     ok = 0;
                     goto cleanup;
                 }
+            }
         }
-        fprintf(stderr, "Inkling2 tiled prefill parity old=%u tokens=%u window=%u max_abs=%.9g\n",
-                old, n, window, max_error);
+        fprintf(stderr, "Inkling2 tiled prefill parity old=%u tokens=%u window=%u max_abs=%.9g different_bits=%zu/%zu\n",
+                old, n, window, max_error, different_bits, 2u * count);
         CHECK(setenv(tiled_disable, "1", 1) == 0);
         CHECK(ds4_gpu_inkling2_attention_prefill_tensor(
             to[0], tq, tk, tv, tnk, tnv, b, ts,
