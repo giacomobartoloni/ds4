@@ -24962,24 +24962,36 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
         (sink_logits && !ds4_gpu_inkling2_tensor_fits(
             sink_logits, sink_bytes, "batched attention sinks"))) return 0;
 
-    /* M4 A/B: split-K wins on small query batches, not on the full
-     * 512-token chunk. Read the rollback/override at dispatch time so
-     * same-engine tests and benchmarks can switch paths. */
+    /* M4 A/B: retain the small-batch split-K policy and use query
+     * tiling for large native-shape batches. Keep explicit overrides
+     * and rollback switches readable at dispatch time. */
+    const bool native_shape =
+        query_heads == 24u && kv_heads == 8u && head_dim == 128u;
+    const bool m4_native = native_shape &&
+        ds4_gpu_device_name_contains("Apple M4");
+    const uint64_t total_keys = (uint64_t)old_count + n_tokens;
     const char *split_env = getenv("DS4_INKLING2_PREFILL_SPLIT_K");
     const bool force_split = split_env && strcmp(split_env, "1") == 0;
     const bool auto_split =
         (!split_env || strcmp(split_env, "auto") == 0) &&
-        ds4_gpu_device_name_contains("Apple M4") &&
-        query_heads == 24u && kv_heads == 8u && head_dim == 128u &&
-        n_tokens <= 32u;
+        m4_native && n_tokens <= 32u;
     const bool use_split = (force_split || auto_split) &&
         getenv("DS4_METAL_DISABLE_INKLING2_PREFILL_SPLIT_K") == NULL;
-    const uint64_t total_keys = (uint64_t)old_count + n_tokens;
+
+    const char *tiled_env = getenv("DS4_INKLING2_PREFILL_TILED");
+    const bool force_tiled = tiled_env && strcmp(tiled_env, "1") == 0;
+    const bool auto_tiled =
+        (!tiled_env || strcmp(tiled_env, "auto") == 0) &&
+        m4_native && n_tokens >= 128u && total_keys >= 512u;
+    const bool request_tiled = (force_tiled || auto_tiled) &&
+        !(force_split && use_split) &&
+        getenv("DS4_METAL_DISABLE_INKLING2_PREFILL_TILED") == NULL &&
+        native_shape;
     const uint32_t tiles = (uint32_t)((total_keys + 255u) / 256u);
     const uint64_t scratch_limit = 32ull * 1024u * 1024u;
     const uint64_t tile_row_bytes = (uint64_t)tiles * (head_dim + 2u) * sizeof(float);
     uint32_t chunk = 0u;
-    if (use_split && sliding_window == 0u && total_keys >= 2048u &&
+    if (!request_tiled && use_split && sliding_window == 0u && total_keys >= 2048u &&
         tile_row_bytes <= scratch_limit / query_heads) {
         const uint64_t token_bytes = tile_row_bytes * query_heads;
         chunk = (uint32_t)(scratch_limit / token_bytes);
@@ -25013,6 +25025,17 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
             if (force_split) return 0;
             chunk = 0u;
             pipeline = ds4_gpu_get_pipeline("kernel_inkling2_attention_prefill");
+        }
+        bool tiled = false;
+        if (request_tiled) {
+            id<MTLComputePipelineState> candidate =
+                ds4_gpu_get_pipeline("kernel_inkling2_attention_prefill_tiled");
+            if (!candidate && force_tiled) return 0;
+            if (candidate && candidate.threadExecutionWidth == 32u &&
+                candidate.maxTotalThreadsPerThreadgroup >= 128u) {
+                pipeline = candidate;
+                tiled = true;
+            }
         }
         if (!pipeline) return 0;
         ds4_gpu_inkling2_attention_prefill_args args = {
@@ -25050,12 +25073,17 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
         [enc setBuffer:ds4_gpu_tensor_buffer(relative_bias)
                 offset:ds4_gpu_tensor_offset(relative_bias) atIndex:6];
         if (!chunk) {
-            DS4_TEST_NOTE("kernel_inkling2_attention_prefill");
+            if (tiled) {
+                DS4_TEST_NOTE("kernel_inkling2_attention_prefill_tiled");
+            } else {
+                DS4_TEST_NOTE("kernel_inkling2_attention_prefill");
+            }
             [enc setBuffer:ds4_gpu_tensor_buffer(sink_logits)
                     offset:ds4_gpu_tensor_offset(sink_logits) atIndex:7];
             [enc setBuffer:ds4_gpu_tensor_buffer(out)
                     offset:ds4_gpu_tensor_offset(out) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(query_heads, n_tokens, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(query_heads,
+                    tiled ? (n_tokens + 3u) / 4u : n_tokens, 1)
                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             ds4_gpu_tensor *scratch = g_inkling_prefill_split_scratch;

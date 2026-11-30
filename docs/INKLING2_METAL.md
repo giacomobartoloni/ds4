@@ -463,3 +463,126 @@ build-time allocation limit. The focused Metal test exercises exact layout,
 a small context, final row, and worst-case synthetic route-map bucket as
 well as distributed routing. Run the default and 32-token clean builds;
 Apple Metal and real-model performance are not yet validated for this change.
+
+
+## Query-tiled prefill attention
+
+On Apple M4, native 24/8-head, 128-dimension prefill selects query tiling
+when the batch contains at least 128 queries and old_count + n_tokens is
+at least 512 (full or sliding attention). The existing small-batch
+split-K policy is unchanged. Other devices, unsupported shapes/SIMD
+widths, and smaller batches keep their previous dispatch.
+`DS4_INKLING2_PREFILL_TILED` unset or `auto` selects this policy; `1`
+requests tiling explicitly and `0` disables it. An explicit enabled
+split-K request takes precedence. The presence of
+`DS4_METAL_DISABLE_INKLING2_PREFILL_TILED` restores the previous policy.
+If the tiled pipeline is unavailable, automatic selection falls back
+to baseline; a missing explicitly requested pipeline remains an error.
+For a baseline-only A/B set both prefill switches to `0`.
+These conservative thresholds are based on M4 measurements; smaller
+batches and other devices have not been admitted automatically.
+
+One 128-thread threadgroup processes up to four adjacent query rows for
+one head. Four 32-lane SIMD groups independently maintain FP32 online
+softmax state, sharing 16 FP16 K/V rows (8 KiB threadgroup storage).
+The old FP16 ring and new FP32 chunk use the same FP16 conversion as the
+existing prefill. Per-query causal/window bounds and relative-bias
+distances are preserved; the optional sink contributes once per query.
+Inactive tail rows participate in tile barriers without accessing query
+or output memory. No extra persistent device allocation or public GPU
+API is required. Split-K and tiled are separate dispatch variants, not a
+combined tiled split-K kernel.
+
+The existing Metal A/B fixture compares tiled output with baseline at
+the same absolute tolerance (8e-5), exercises wraparound, empty old
+context, key and query tile boundaries, sliding windows, near-maximum
+positions, optional bias/sink, batched dispatch and rollback. The M4
+benchmark rotates baseline, split-K (when eligible) and tiled on the
+same tensors; kernel counters check the selected path during warmup.
+
+```sh
+make clean
+make test-inkling2-metal test-inkling2-session
+DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1 make test-inkling2-metal
+DS4_INKLING2_PREFILL_TILED=1 make test-inkling2-session
+make inkling2-metal-m4-bench
+make clean
+make INKLING2_MAX_BATCH=32 test-inkling2-metal test-inkling2-session
+```
+
+M4 validation of the initial tiled kernel at 3b70df1 passed the focused
+operator and synthetic session tests (default and 32-token builds, normal
+and unretained command buffers). Maximum tiled absolute operator error
+was 2.47359276e-6 against the 8e-5 tolerance. Synthetic attention speedups
+were 1.289–6.201x versus baseline and 4.346–5.669x versus split-K.
+
+The same Inkling-2-Mini IQ4_NL GGUF, 2048 raw prompt tokens from
+`speed-bench/promessi_sposi.txt`, context allocation 8225, 32 teacher-forced
+decode tokens, and A/B/B/A runs measured 54.76/55.16 tokens/s with the
+previous policy and 151.87/150.85 tokens/s with tiled (2.75x mean prefill
+speedup). Decode was 4.64/4.53 and 4.51/4.64 tokens/s respectively.
+Both paths reproduced their own frontier logits exactly, but the
+cross-path maximum absolute error was 0.67621088 (RMSE 0.137478025);
+argmax 11 and top-10 membership agreed. This is not numerical parity.
+
+The follow-up tiled kernel folds products in the same descending-stride
+order as baseline (64, 32, then the five SIMD shuffles), keeps one lane's
+online softmax state, and uses the baseline scalar value update. The
+focused test now reports bitwise differences as well as absolute error.
+Compiler contraction/reassociation may still differ; matching the
+source-level tree does not guarantee bitwise equivalence. This was investigated in the subsequent local contraction fix below.
+
+The multi-frontier benchmark with generation also exposed an independent
+Inkling payload issue: the generic KV snapshot restore fails with
+`KV checkpoint raw ring layout does not match current context` even with
+tiled disabled. Use one frontier (`--ctx-start` equal to `--ctx-max`) or
+`--gen-tokens 0` for prefill-only sweeps until the snapshot path is fixed.
+
+At 5b67faa, the same checkpoint-free GGUF A/B/B/A measured mean prefill
+53.96 versus 139.98 tokens/s (2.59x), identical mean decode throughput
+(4.64 tokens/s), exact within-arm repeatability, and cross-arm frontier
+max_abs=0.571635515, RMSE=0.127690867, argmax=11/11, top-10 overlap=9/10.
+The focused operator max error was 1.78813934e-7; the smaller operator
+error did not resolve the model-level discrepancy.
+
+A diagnostic 2x2 sweep (explicit baseline/tiled, Split-K disabled,
+512-token runtime groups, same GGUF/prompt, ctx allocation 8225,
+frontiers 512/1024/1536/2048, no decode) gave:
+
+| Frontier | Fast max abs | Fast RMSE | Safe max abs | Safe RMSE |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 0.15460384 | 0.0353097498 | 0 | 0 |
+| 1024 | 0.53312302 | 0.127973346 | 0 | 0 |
+| 1536 | 0.27803612 | 0.0613271877 | 0 | 0 |
+| 2048 | 0.571635515 | 0.127690867 | 0 | 0 |
+
+Argmax agreed at all frontiers and no nonfinite mismatch was observed.
+Global `DS4_METAL_MATH_SAFE=1` eliminates cross-path drift on this fixture;
+it does not establish equality to the historical fast-math baseline.
+Keep the global production math policy unchanged. Commit ac69e7f
+uses the existing IQ4_NL idiom, `#pragma clang fp contract(off)`, only
+around the tiled QK products and the stride-64/32 fold, since baseline
+materializes products before its shared-memory reduction. This eliminates the measured drift on the validated M4 cases.
+
+At ac69e7f, the default 512 build and clean 32 build, unretained operator
+test, forced tiled session, and restored default build all pass. Tiled
+outputs have zero differing FP32 bits in all executed attention fixture
+cases. The context allocation remains 713742212 B (512) or 463481732 B
+(32) at context 8192; these are allocation estimates, not process peaks.
+
+Fast-math IQ4_NL GGUF prefill at 512, 1024, 1536, 2048 matches the
+historical fast baseline exactly in all serialized logits. The aggregate
+2048-token prefill is about 2.67x faster. A single-frontier 8192-token
+A/B with identical teacher-forced continuation (32 tokens) reports
+identical frontier JSON and all 32 decode hashes, 30.06 vs 97.65
+prefill tokens/s (3.25x), and 4.05 vs 3.96 decode tokens/s. One run per
+arm is insufficient to establish a decode regression. Synthetic
+attention speedups range from 2.13x to 5.42x on the eight measured cases;
+the empty-context result is noisy.
+
+The automatic dispatch is a separate host-only change. The fixture
+checks the 127/128 query and 511/512 total-key boundaries, both attention
+modes, explicit auto and rollback, alongside the prior Split-K cases.
+Repeat these tests and same-GGUF before/after with tiled unset vs
+`DS4_INKLING2_PREFILL_TILED=0` before merging. The independent Inkling
+snapshot/restore problem remains outside this change.
