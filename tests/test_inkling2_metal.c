@@ -1130,8 +1130,8 @@ cleanup:
     return ok;
 }
 
-static int test_expert_route_map_512(void) {
-    enum { TOKENS = 512, EXPERTS = 128, USED = 8, ROUTES = TOKENS * USED };
+static int test_expert_route_map_capacity(void) {
+    enum { TOKENS = DS4_INKLING_GPU_MOE_MAX_TOKENS, EXPERTS = 128, USED = 8, ROUTES = TOKENS * USED };
     const uint64_t route_map_bytes =
         (uint64_t)EXPERTS * ROUTES * sizeof(uint32_t);
     int ok = 1;
@@ -1173,6 +1173,21 @@ static int test_expert_route_map_512(void) {
     }
     CHECK(total == ROUTES);
 
+    /* Synthetic maximum bucket: every route maps to the same expert. */
+    for (uint32_t i = 0; i < ROUTES; i++) ids[i] = 17;
+    CHECK(ds4_gpu_tensor_write(tid, 0, ids, sizeof(ids)));
+    CHECK(ds4_gpu_inkling2_expert_route_map_rows_tensor(
+        g_operator_context.moe.route_map, g_operator_context.moe.route_counts,
+        tid, TOKENS, EXPERTS, USED));
+    CHECK(ds4_gpu_tensor_read(g_operator_context.moe.route_counts, 0,
+                              counts, sizeof(counts)));
+    CHECK(ds4_gpu_tensor_read(g_operator_context.moe.route_map, 0,
+                              routes, route_map_bytes));
+    for (uint32_t expert = 0; expert < EXPERTS; expert++)
+        CHECK(counts[expert] == (expert == 17u ? ROUTES : 0u));
+    for (uint32_t i = 0; i < ROUTES; i++)
+        CHECK(routes[17u * ROUTES + i] == i);
+
 cleanup:
     free(routes);
     ds4_gpu_tensor_free(tid);
@@ -1211,7 +1226,7 @@ static int report_expert_iq4_parity(const char *label,
  * Only experts 0..7 have routes, so the remaining weight pages stay zero while
  * the buffer still describes the complete 128-expert tensor layout. */
 static int test_expert_grouped_iq4_full_shape(void) {
-    enum { TOKENS = 512, EXPERTS = 128, USED = 8,
+    enum { TOKENS = DS4_INKLING_GPU_MOE_MAX_TOKENS, EXPERTS = 128, USED = 8,
            HIDDEN = 2304, FFN = 1152, ROUTES = TOKENS * USED };
     const uint32_t gate_out_dim = 2u * FFN;
     const uint32_t gate_row_bytes = HIDDEN / 32u * 18u;
@@ -1733,16 +1748,12 @@ static int test_gpu_context_owns_independent_visit_state(void) {
     CHECK(ds4_inkling_gpu_context_required_bytes(&plan, 2048u, &bytes_2048));
     CHECK(ds4_inkling_gpu_context_required_bytes(&plan, 8192u, &bytes_8192));
     CHECK(bytes_8192 > bytes_2048);
-    CHECK(bytes_8192 > 690u * 1024u * 1024u &&
-          bytes_8192 < 720u * 1024u * 1024u);
     CHECK(ds4_inkling_gpu_context_required_bytes(&plan, 65536u,
                                                 &bytes_65536));
     CHECK(bytes_65536 > bytes_8192);
-    CHECK(bytes_65536 > (2ull << 30) && bytes_65536 < (3ull << 30));
     CHECK(ds4_inkling_gpu_context_required_bytes(&plan,
             DS4_INKLING_CONTEXT_MAX, &bytes_max));
     CHECK(bytes_max > bytes_65536);
-    CHECK(bytes_max > (32ull << 30) && bytes_max < (33ull << 30));
     CHECK(!ds4_inkling_gpu_context_required_bytes(&plan,
             DS4_INKLING_CONTEXT_MAX + 1u, &bytes_max));
     CHECK(ds4_inkling_gpu_context_required_bytes(&plan, 8192u, &bytes_8192));
@@ -1750,6 +1761,18 @@ static int test_gpu_context_owns_independent_visit_state(void) {
            (unsigned long long)bytes_8192,
            (double)bytes_8192 / (1024.0 * 1024.0));
     CHECK(ds4_inkling_gpu_context_init(&context, &plan, 2048u));
+    CHECK(context.allocated_bytes == bytes_2048);
+    CHECK(context.batch_capacity == DS4_INKLING_GPU_MOE_MAX_TOKENS);
+    const uint64_t work_bytes = ds4_gpu_tensor_bytes(context.work_storage);
+    CHECK(work_bytes >= 16u * 1024u * 1024u);
+    const uint64_t extra = work_bytes - 16u * 1024u * 1024u;
+    CHECK(bytes_8192 >= extra && bytes_8192 - extra < 450u * 1024u * 1024u);
+    CHECK(bytes_65536 >= extra && bytes_65536 - extra > (2ull << 30) &&
+          bytes_65536 - extra < (3ull << 30));
+    CHECK(bytes_max >= extra && bytes_max - extra > (32ull << 30) &&
+          bytes_max - extra < (33ull << 30));
+    CHECK(context.batch.current[context.batch_capacity - 1u] &&
+          context.batch.attention_output[context.batch_capacity - 1u]);
     CHECK(context.plan.visit_count == DS4_INKLING_VISITS);
     CHECK(context.weight_owner_count == DS4_INKLING_PHYSICAL_LAYERS);
     CHECK(context.slots[6].capacity == DS4_INKLING_SLIDING_WINDOW);
@@ -1797,6 +1820,20 @@ static int test_gpu_context_owns_independent_visit_state(void) {
                   context.slots[j].conv_offset[DS4_INKLING_CONV_FFN_OUT]);
         }
     }
+
+    ds4_inkling_gpu_context_free(&context);
+    uint64_t bytes_small = 0;
+    CHECK(ds4_inkling_gpu_context_required_bytes(&plan, 7u, &bytes_small));
+    CHECK(ds4_inkling_gpu_context_init(&context, &plan, 7u));
+    CHECK(context.allocated_bytes == bytes_small);
+    CHECK(context.batch_capacity == 7u);
+    CHECK(ds4_gpu_tensor_bytes(context.work_storage) == 16u * 1024u * 1024u);
+    CHECK(context.batch.current[6] && !context.batch.current[7]);
+    CHECK(context.batch.attention_output[6] && !context.batch.attention_output[7]);
+    CHECK(ds4_gpu_tensor_bytes(context.moe.route_map) ==
+          128ull * 7u * 8u * sizeof(uint32_t));
+    CHECK(ds4_gpu_tensor_bytes(context.batch.relative_bias_storage) ==
+          7ull * 24u * 1024u * sizeof(float));
 
 cleanup:
     ds4_inkling_gpu_context_free(&context);
@@ -2751,6 +2788,7 @@ static int test_attention_prefill_splitk(void) {
     const uint32_t tokens[] = {1u, 2u, 3u, MAX_T, 3u, 3u, 32u};
     for (unsigned c = 0; c < sizeof(tokens) / sizeof(tokens[0]); ++c) {
         const uint32_t old = old_counts[c], n = tokens[c];
+        if (n > DS4_INKLING_GPU_MOE_MAX_TOKENS) continue;
         const uint64_t first = c == 4u ? UINT64_MAX - n : (uint64_t)CAP + 3u;
         const uint64_t oldest = first - old;
         const uint32_t window = c == 5u ? 1024u : 0u;
@@ -2862,7 +2900,8 @@ int main(void) {
     }
     ds4_inkling_plan operator_plan;
     make_small_plan(&operator_plan);
-    if (!ds4_inkling_gpu_context_init(&g_operator_context, &operator_plan, 128u)) {
+    if (!ds4_inkling_gpu_context_init(&g_operator_context, &operator_plan,
+                                      DS4_INKLING_GPU_MOE_MAX_TOKENS)) {
         fprintf(stderr, "Inkling2 reusable operator workspace setup failed\n");
         ds4_gpu_cleanup();
         return 1;
@@ -2876,7 +2915,7 @@ int main(void) {
     CHECK(test_expert_accumulation());
     CHECK(test_situ_moe_metal());
     CHECK(test_expert_grouped_iq4());
-    CHECK(test_expert_route_map_512());
+    CHECK(test_expert_route_map_capacity());
     CHECK(test_expert_grouped_iq4_full_shape());
     CHECK(test_qk_and_relative_bias());
     CHECK(test_attention_output_gate());

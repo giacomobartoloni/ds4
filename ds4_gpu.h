@@ -1269,7 +1269,13 @@ int ds4_gpu_rms_norm_plain_rows_tensor(
 #ifdef __APPLE__
 /* Inkling 2 controller and routing operators. Tensors are contiguous f32
  * except `selected`, which contains int32 expert IDs in token-major order. */
-enum { DS4_INKLING_GPU_MOE_MAX_TOKENS = 512u };
+/* Build-time workspace limit; the scheduler also supports a runtime cap. */
+#ifndef DS4_INKLING_GPU_MOE_MAX_TOKENS
+#define DS4_INKLING_GPU_MOE_MAX_TOKENS 512u
+#endif
+#if DS4_INKLING_GPU_MOE_MAX_TOKENS < 32 || DS4_INKLING_GPU_MOE_MAX_TOKENS > 512
+#error "Inkling 2 prefill batch must be between 32 and 512 tokens"
+#endif
 
 int ds4_gpu_inkling2_gate_update_tensor(
         ds4_gpu_tensor       *out,
