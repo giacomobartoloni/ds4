@@ -532,3 +532,32 @@ Inkling payload issue: the generic KV snapshot restore fails with
 `KV checkpoint raw ring layout does not match current context` even with
 tiled disabled. Use one frontier (`--ctx-start` equal to `--ctx-max`) or
 `--gen-tokens 0` for prefill-only sweeps until the snapshot path is fixed.
+
+At 5b67faa, the same checkpoint-free GGUF A/B/B/A measured mean prefill
+53.96 versus 139.98 tokens/s (2.59x), identical mean decode throughput
+(4.64 tokens/s), exact within-arm repeatability, and cross-arm frontier
+max_abs=0.571635515, RMSE=0.127690867, argmax=11/11, top-10 overlap=9/10.
+The focused operator max error was 1.78813934e-7; the smaller operator
+error did not resolve the model-level discrepancy.
+
+A diagnostic 2x2 sweep (explicit baseline/tiled, Split-K disabled,
+512-token runtime groups, same GGUF/prompt, ctx allocation 8225,
+frontiers 512/1024/1536/2048, no decode) gave:
+
+| Frontier | Fast max abs | Fast RMSE | Safe max abs | Safe RMSE |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 0.15460384 | 0.0353097498 | 0 | 0 |
+| 1024 | 0.53312302 | 0.127973346 | 0 | 0 |
+| 1536 | 0.27803612 | 0.0613271877 | 0 | 0 |
+| 2048 | 0.571635515 | 0.127690867 | 0 | 0 |
+
+Argmax agreed at all frontiers and no nonfinite mismatch was observed.
+Global `DS4_METAL_MATH_SAFE=1` eliminates cross-path drift on this fixture;
+it does not establish equality to the historical fast-math baseline.
+Keep the global production math policy unchanged. The next local change
+uses the existing IQ4_NL idiom, `#pragma clang fp contract(off)`, only
+around the tiled QK products and the stride-64/32 fold, since baseline
+materializes products before its shared-memory reduction. This tests
+contraction as a specific hypothesis, not a proven sole cause. Rerun
+operator bit counts and the fast-math GGUF sweep before deciding whether
+further local arithmetic alignment is needed.

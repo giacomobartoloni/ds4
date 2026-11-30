@@ -1391,11 +1391,18 @@ kernel void kernel_inkling2_attention_prefill_tiled(
                 // inside the SIMD group. A serial four-term sum followed
                 // by simd_sum changes rounding in the recurrent model.
                 const uint index = k * DIM + lane;
-                const float p0 = q[0] * float(tile_k[index]);
-                const float p1 = q[1] * float(tile_k[index + 32u]);
-                const float p2 = q[2] * float(tile_k[index + 64u]);
-                const float p3 = q[3] * float(tile_k[index + 96u]);
-                float dot = (p0 + p2) + (p1 + p3);
+                float dot;
+                {
+#pragma clang fp contract(off)
+                    // Baseline materializes each product before the first
+                    // shared-memory barrier. Do not fuse a product into
+                    // either of the two local reduction steps.
+                    const float p0 = q[0] * float(tile_k[index]);
+                    const float p1 = q[1] * float(tile_k[index + 32u]);
+                    const float p2 = q[2] * float(tile_k[index + 64u]);
+                    const float p3 = q[3] * float(tile_k[index + 96u]);
+                    dot = (p0 + p2) + (p1 + p3);
+                }
                 for (uint stride = 16u; stride > 0u; stride >>= 1u)
                     dot += simd_shuffle_down(dot, ushort(stride));
 
