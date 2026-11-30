@@ -444,3 +444,22 @@ paths at the 2048-key and 32/33-token boundaries. The automatic policy
 still needs M4 validation. These are isolated synthetic operator
 measurements, not end-to-end throughput. Other Apple GPU generations,
 contexts beyond 8192 cached keys and real GGUF parity remain unverified.
+
+
+## Exact Inkling work arena sizing
+
+The existing aligned workspace layout is shared between the memory estimator
+and view binding. The session allocates only min(context capacity, build
+batch limit) rows, with the historical 16 MiB arena minimum. The existing
+session evaluation already bounds group size by the build limit and the
+remaining context capacity. The current relative-bias and controller batch
+buffers and mapped/grouped expert dispatch paths are preserved.
+
+The default build limit remains 512. For a lower-memory comparison, rebuild
+all objects with `make clean && make INKLING2_MAX_BATCH=32` (valid build
+limits: 32 through 512). Restore default with another clean rebuild. The
+existing runtime `DS4_INKLING2_MAX_BATCH` knob changes scheduling, not the
+build-time allocation limit. The focused Metal test exercises exact layout,
+a small context, final row, and worst-case synthetic route-map bucket as
+well as distributed routing. Run the default and 32-token clean builds;
+Apple Metal and real-model performance are not yet validated for this change.
