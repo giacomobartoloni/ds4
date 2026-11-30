@@ -2797,16 +2797,18 @@ static int test_attention_prefill_variants(void) {
         CHECK(tr[i] && to[i]);
     }
     const uint32_t old_counts[] = {2046u, 2047u, 2048u, CAP, CAP, 2048u, CAP,
-                                   0u, 15u, 16u, 17u, 1023u, 17u};
+                                   0u, 15u, 16u, 17u, 1023u, 17u,
+                                   385u, 383u, 384u, 384u};
     const uint32_t tokens[] = {1u, 2u, 3u, 33u, 3u, 3u, 32u,
                                5u, 4u, 16u, 17u, 5u,
-                               DS4_INKLING_GPU_MOE_MAX_TOKENS};
+                               DS4_INKLING_GPU_MOE_MAX_TOKENS,
+                               127u, 128u, 128u, 128u};
     for (unsigned c = 0; c < sizeof(tokens) / sizeof(tokens[0]); ++c) {
         const uint32_t old = old_counts[c], n = tokens[c];
         if (n > DS4_INKLING_GPU_MOE_MAX_TOKENS) continue;
         const uint64_t first = c == 4u ? UINT64_MAX - n : (uint64_t)CAP + 3u;
         const uint64_t oldest = first - old;
-        const uint32_t window = (c == 5u || c == 11u) ? 1024u : 0u;
+        const uint32_t window = (c == 5u || c == 11u || c == 16u) ? 1024u : 0u;
         const uint32_t extent = (c == 2u || c == 12u) ? 0u : EXTENT;
         const ds4_gpu_tensor *b = extent ? tb : NULL;
         const bool eligible = window == 0u && (uint64_t)old + n >= 2048u;
@@ -2814,6 +2816,7 @@ static int test_attention_prefill_variants(void) {
         uint64_t partial_before = ds4_gpu_test_kernel_runs(partial_kernel);
         uint64_t merge_before = ds4_gpu_test_kernel_runs(merge_kernel);
         CHECK(setenv(env, "0", 1) == 0);
+        CHECK(setenv(tiled_env, "0", 1) == 0);
         for (unsigned i = 0; i < 2; ++i)
             CHECK(ds4_gpu_inkling2_attention_prefill_tensor(
                 tr[i], tq, tk, tv, tnk, tnv, b, i ? NULL : ts,
@@ -2853,41 +2856,61 @@ static int test_attention_prefill_variants(void) {
         fprintf(stderr, "Inkling2 split-K prefill parity old=%u tokens=%u window=%u max_abs=%.9g\n",
                 old, n, window, max_error);
 
-        /* The default and explicit auto mode must agree. On an eligible
-         * device, the first small-batch case establishes auto admission;
-         * the following cases pin the threshold, 32/33 and SWA boundaries. */
+        /* Default and explicit auto agree. Small-batch split-K establishes
+         * device admission before the large-batch tiled threshold cases.
+         * Check both the explicit tiled=0 and the rollback switch. */
         const bool auto_shape = eligible && n <= 32u;
-        for (unsigned mode = 0; mode < 3u; ++mode) {
+        const bool tiled_shape = n >= 128u && (uint64_t)old + n >= 512u;
+        for (unsigned mode = 0; mode < 5u; ++mode) {
             base_before = ds4_gpu_test_kernel_runs(baseline_kernel);
             partial_before = ds4_gpu_test_kernel_runs(partial_kernel);
             merge_before = ds4_gpu_test_kernel_runs(merge_kernel);
+            const uint64_t auto_tiled_before = ds4_gpu_test_kernel_runs(tiled_kernel);
+            CHECK(unsetenv(disable) == 0);
+            CHECK(unsetenv(tiled_disable) == 0);
             if (mode == 0u) {
                 CHECK(unsetenv(env) == 0);
+                CHECK(unsetenv(tiled_env) == 0);
             } else if (mode == 1u) {
                 CHECK(setenv(env, "auto", 1) == 0);
-            } else {
+                CHECK(setenv(tiled_env, "auto", 1) == 0);
+            } else if (mode == 2u) {
                 CHECK(setenv(env, "1", 1) == 0);
                 CHECK(setenv(disable, "1", 1) == 0);
+                CHECK(setenv(tiled_env, "0", 1) == 0);
+            } else if (mode == 3u) {
+                CHECK(setenv(env, "auto", 1) == 0);
+                CHECK(setenv(tiled_env, "0", 1) == 0);
+            } else {
+                CHECK(setenv(env, "auto", 1) == 0);
+                CHECK(unsetenv(tiled_env) == 0);
+                CHECK(setenv(tiled_disable, "1", 1) == 0);
             }
             CHECK(ds4_gpu_inkling2_attention_prefill_tensor(
                 to[0], tq, tk, tv, tnk, tnv, b, ts,
                 QH, KVH, DIM, CAP, old, n, oldest, first, window, extent));
             const uint64_t partials = ds4_gpu_test_kernel_runs(partial_kernel) - partial_before;
-            CHECK(partials <= 1u);
+            const uint64_t tiled_runs = ds4_gpu_test_kernel_runs(tiled_kernel) - auto_tiled_before;
+            CHECK(partials + tiled_runs <= 1u);
             CHECK(ds4_gpu_test_kernel_runs(merge_kernel) == merge_before + partials);
-            CHECK(ds4_gpu_test_kernel_runs(baseline_kernel) == base_before + 1u - partials);
+            CHECK(ds4_gpu_test_kernel_runs(baseline_kernel) ==
+                  base_before + 1u - partials - tiled_runs);
             if (mode == 0u && auto_shape && auto_device < 0)
                 auto_device = partials != 0u;
             CHECK(partials == (uint64_t)(mode != 2u && auto_shape && auto_device == 1));
+            CHECK(tiled_runs == (uint64_t)(mode < 2u && tiled_shape && auto_device == 1));
             CHECK(ds4_gpu_tensor_read(tr[0], 0, expected, count * sizeof(float)));
             CHECK(ds4_gpu_tensor_read(to[0], 0, actual, count * sizeof(float)));
             for (size_t k = 0; k < count; ++k)
                 CHECK(near(actual[k], expected[k], 8e-5f));
+            if (tiled_runs)
+                CHECK(memcmp(actual, expected, count * sizeof(float)) == 0);
             if (mode == 0u)
-                fprintf(stderr, "Inkling2 split-K prefill auto old=%u tokens=%u window=%u kernel=%s\n",
-                        old, n, window, partials ? "split-K" : "baseline");
+                fprintf(stderr, "Inkling2 prefill auto old=%u tokens=%u window=%u kernel=%s\n",
+                        old, n, window, tiled_runs ? "tiled" : partials ? "split-K" : "baseline");
         }
         CHECK(unsetenv(disable) == 0);
+        CHECK(unsetenv(tiled_disable) == 0);
 
         /* Same baseline, two consecutive dispatches, including a partial
          * query group and the union of per-query sliding windows. */
@@ -2923,6 +2946,7 @@ static int test_attention_prefill_variants(void) {
         }
         fprintf(stderr, "Inkling2 tiled prefill parity old=%u tokens=%u window=%u max_abs=%.9g different_bits=%zu/%zu\n",
                 old, n, window, max_error, different_bits, 2u * count);
+        if (auto_device == 1) CHECK(different_bits == 0u);
         CHECK(setenv(tiled_disable, "1", 1) == 0);
         CHECK(ds4_gpu_inkling2_attention_prefill_tensor(
             to[0], tq, tk, tv, tnk, tnv, b, ts,
