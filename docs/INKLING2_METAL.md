@@ -344,13 +344,39 @@ working set (outside the Inkling session-state allocation estimate).
 The existing device cleanup releases it. Only the already-supported single
 resident Inkling session is in scope.
 
-The focused Metal test compares serial and split attention on 2057 keys,
-four query heads, two KV heads, nonzero absolute cache positions, wrapped
-ring indices, relative bias, and attention sink; it also exercises the
-no-bias/no-sink case. The serial path is forced by a covering sliding window
-with the identical valid key set.
+The focused Metal test compares serial and split attention at 1, 1023,
+1024, 1025, 2047, 2048, 2049, 4096 and 8192 keys, using eight query heads,
+two KV heads, wrapped absolute cache positions, relative bias and positive,
+negative or absent sinks. It includes high-logit and near-UINT64_MAX
+positions. The serial path is forced by a covering sliding window with the
+identical valid key set.
 
-**Validation status:** this candidate was authored remotely without Apple
-Metal execution. Metal compilation, numeric tests, same-GGUF parity and
-long-prompt performance must be run on the M4 before merging into the feature
-branch. The optimization is not yet a measured performance improvement.
+**Measured validation (Apple M4, 32 GiB):** a clean rebuild and
+`make test-inkling2-metal` passed on the rebased branch (0464d8f);
+maximum split-K error was 2.50712037e-6 against an 8e-5 tolerance.
+The existing prefill and expert operator regression tests also passed.
+The synthetic `make inkling2-metal-m4-bench` uses 24 query heads, 8 KV
+heads and 128 dimensions, two warmups and three runs of three synchronous
+operations. Results supplied from the M4 run:
+
+| Decode cache | Earlier cooperative baseline, ms/op | Split-K after rebase, ms/op |
+| --- | --- | --- |
+| SWA, 1024 rows | 3.161 / 2.789 / 2.608 | 2.802 / 2.310 / 2.033 |
+| Full attention, 8192 rows | 13.922 / 13.664 / 13.926 | 3.779 / 3.622 / 3.797 |
+
+Full-attention mean latency decreased from 13.837 to 3.733 ms/op
+(approximately 3.71x faster, 73.0% lower latency). The baseline is the
+previously documented historical measurement, not a simultaneous A/B run.
+SWA retains the existing kernel. These are isolated synthetic decode
+operator measurements, not end-to-end model throughput or prefill speed.
+
+Follow-up scratch hardening retains replaced buffers until pending work
+completes, including unretained-reference command buffers, and adds explicit
+ordering around attention in concurrent encoders. The new batch parity
+fixture uses the model's 24/8 head shape, 128 dimensions, relative extent
+1024, causal masking with future keys in the cache, scratch growth and
+reuse within one batch, and a dependent query. This follow-up has not yet
+been executed on the M4; rerun the focused test and benchmark (also with
+`DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1` for the focused test).
+Same-GGUF parity, long-context performance beyond 8192 keys, and end-to-end
+model throughput remain unverified.

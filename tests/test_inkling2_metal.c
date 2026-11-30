@@ -2587,6 +2587,110 @@ cleanup:
     return ok;
 }
 
+/* Exercise scratch growth and reuse before command-buffer completion, at
+ * the model's real GQA shape. Serial references also cover causal masking
+ * with future keys present and a dependent query consuming an earlier output. */
+static int test_attention_splitk_batch(void) {
+    enum { QH = 24, KVH = 8, DIM = 128, CAPACITY = 8192,
+           EXTENT = 1024, N = QH * DIM };
+    const size_t elements = (size_t)CAPACITY * KVH * DIM;
+    const size_t bytes = elements * sizeof(uint16_t);
+    uint16_t *keys = malloc(bytes), *values = malloc(bytes);
+    float *bias = malloc((size_t)QH * EXTENT * sizeof(float));
+    float query[N], sink[QH], expected[N], actual[N];
+    ds4_gpu_tensor *tk = NULL, *tv = NULL, *tq = NULL, *tb = NULL, *ts = NULL;
+    ds4_gpu_tensor *refs[3] = {NULL}, *outs[3] = {NULL};
+    int ok = 1, batch_open = 0;
+    float max_error = 0.0f;
+
+    CHECK(keys && values && bias);
+    for (size_t i = 0; i < elements; ++i) {
+        static const uint16_t k[] = {0x3800u, 0xbc00u, 0x3400u, 0x3c00u};
+        static const uint16_t v[] = {0xbc00u, 0x3800u, 0x3c00u, 0xb800u};
+        const size_t row = i / (KVH * DIM);
+        keys[i] = k[(i + row / 7u + row / 257u) % 4u];
+        values[i] = v[(i / 3u + row / 11u + row / 251u) % 4u];
+    }
+    for (uint32_t i = 0; i < N; ++i)
+        query[i] = (float)((int)(i % 31u) - 15) / 11.0f;
+    for (uint32_t i = 0; i < QH * EXTENT; ++i)
+        bias[i] = (float)((int)(i % 13u) - 6) / 17.0f;
+    for (uint32_t i = 0; i < QH; ++i)
+        sink[i] = (float)((int)i - 12) / 4.0f;
+
+    tk = upload(keys, bytes);
+    tv = upload(values, bytes);
+    tq = upload(query, sizeof(query));
+    tb = upload(bias, (size_t)QH * EXTENT * sizeof(float));
+    ts = upload(sink, sizeof(sink));
+    CHECK(tk && tv && tq && tb && ts);
+    for (uint32_t i = 0; i < 3u; ++i) {
+        refs[i] = ds4_gpu_tensor_alloc(sizeof(expected));
+        outs[i] = ds4_gpu_tensor_alloc(sizeof(actual));
+        CHECK(refs[i] && outs[i]);
+    }
+
+    /* A covering sliding window forces serial attention. The first and third
+     * calls deliberately have more cached keys than their causal query sees. */
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        refs[0], tq, tk, tv, tb, ts, QH, KVH, DIM, 4096u, 4096u,
+        0u, 2048u, 4096u, EXTENT));
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        refs[1], tq, tk, tv, tb, NULL, QH, KVH, DIM, CAPACITY, CAPACITY,
+        0u, 8191u, CAPACITY, EXTENT));
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        refs[2], refs[0], tk, tv, tb, ts, QH, KVH, DIM, CAPACITY, 4096u,
+        0u, 3072u, 4096u, EXTENT));
+
+    CHECK(ds4_gpu_begin_commands());
+    batch_open = 1;
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        outs[0], tq, tk, tv, tb, ts, QH, KVH, DIM, 4096u, 4096u,
+        0u, 2048u, 0u, EXTENT));
+    /* The larger capacity forces scratch growth while the first dispatch
+     * still references the previous allocation. */
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        outs[1], tq, tk, tv, tb, NULL, QH, KVH, DIM, CAPACITY, CAPACITY,
+        0u, 8191u, 0u, EXTENT));
+    /* Reuse the new scratch immediately and consume the first GPU output. */
+    CHECK(ds4_gpu_inkling2_attention_decode_tensor(
+        outs[2], outs[0], tk, tv, tb, ts, QH, KVH, DIM, CAPACITY, 4096u,
+        0u, 3072u, 0u, EXTENT));
+    batch_open = 0;
+    CHECK(ds4_gpu_end_commands());
+
+    for (uint32_t i = 0; i < 3u; ++i) {
+        CHECK(ds4_gpu_tensor_read(refs[i], 0, expected, sizeof(expected)));
+        CHECK(ds4_gpu_tensor_read(outs[i], 0, actual, sizeof(actual)));
+        for (uint32_t j = 0; j < N; ++j) {
+            if (!near_record(actual[j], expected[j], 8e-5f, &max_error)) {
+                fprintf(stderr, "Inkling2 split-K batch mismatch call=%u index=%u: %.9g vs %.9g\n",
+                        i, j, actual[j], expected[j]);
+                ok = 0;
+                goto cleanup;
+            }
+        }
+    }
+    fprintf(stderr, "Inkling2 split-K batch parity (24/8 heads, 128 dim): max_abs=%.9g\n",
+            max_error);
+
+cleanup:
+    if (batch_open && !ds4_gpu_end_commands()) ok = 0;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        ds4_gpu_tensor_free(refs[i]);
+        ds4_gpu_tensor_free(outs[i]);
+    }
+    ds4_gpu_tensor_free(tk);
+    ds4_gpu_tensor_free(tv);
+    ds4_gpu_tensor_free(tq);
+    ds4_gpu_tensor_free(tb);
+    ds4_gpu_tensor_free(ts);
+    free(keys);
+    free(values);
+    free(bias);
+    return ok;
+}
+
 int main(void) {
     int ok = 1;
     if (!ds4_gpu_init()) {
@@ -2616,6 +2720,7 @@ int main(void) {
     CHECK(test_attention_prefill_matches_decode());
     CHECK(test_attention_and_shortconv());
     CHECK(test_attention_splitk_long());
+    CHECK(test_attention_splitk_batch());
     CHECK(test_loop_mix_and_control_metal());
     CHECK(test_gpu_context_owns_independent_visit_state());
     fprintf(stderr,

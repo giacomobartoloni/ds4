@@ -24792,11 +24792,18 @@ int ds4_gpu_inkling2_attention_decode_tensor(
     ds4_gpu_tensor *split_scratch = NULL;
     if (split) {
         const uint64_t scratch_bytes = (uint64_t)query_heads *
-            ((capacity + 255u) / 256u) * (head_dim + 2u) * sizeof(float);
+            (((uint64_t)capacity + 255u) / 256u) * (head_dim + 2u) * sizeof(float);
         if (!g_inkling_attention_scratch ||
             ds4_gpu_tensor_bytes(g_inkling_attention_scratch) < scratch_bytes) {
             ds4_gpu_tensor *next = ds4_gpu_tensor_alloc(scratch_bytes);
             if (!next) return 0;
+            /* Unretained command buffers may still reference the old storage.
+             * Keep it alive until the open/pending batches complete. */
+            if (g_inkling_attention_scratch &&
+                (g_batch_cb || [g_pending_cbs count] != 0)) {
+                [g_transient_buffers addObject:
+                    ds4_gpu_tensor_buffer(g_inkling_attention_scratch)];
+            }
             ds4_gpu_tensor_free(g_inkling_attention_scratch);
             g_inkling_attention_scratch = next;
         }
@@ -24809,6 +24816,9 @@ int ds4_gpu_inkling2_attention_decode_tensor(
                 ? "kernel_inkling2_attention_split_partial"
                 : "kernel_inkling2_attention_decode");
         if (!pipeline) return 0;
+        id<MTLComputePipelineState> merge = split
+            ? ds4_gpu_get_pipeline("kernel_inkling2_attention_split_merge") : nil;
+        if (split && !merge) return 0;
         ds4_gpu_inkling2_attention_args args = {
             .query_heads = query_heads,
             .kv_heads = kv_heads,
@@ -24826,6 +24836,10 @@ int ds4_gpu_inkling2_attention_decode_tensor(
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         if (!enc) return 0;
+        /* A concurrent encoder must finish earlier producers (and any prior
+         * scratch readers) before this attention dispatch consumes or writes. */
+        if (enc.dispatchType == MTLDispatchTypeConcurrent)
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:ds4_gpu_tensor_buffer(query)
@@ -24849,9 +24863,6 @@ int ds4_gpu_inkling2_attention_decode_tensor(
             if (!owned) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             else ds4_gpu_end_compute_encoder(cb, enc);
 
-            id<MTLComputePipelineState> merge =
-                ds4_gpu_get_pipeline("kernel_inkling2_attention_split_merge");
-            if (!merge) return 0;
             enc = ds4_gpu_compute_encoder(cb);
             if (!enc) return 0;
             [enc setComputePipelineState:merge];
@@ -24871,6 +24882,11 @@ int ds4_gpu_inkling2_attention_decode_tensor(
             [enc dispatchThreadgroups:MTLSizeMake(query_heads, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+        /* Order output consumers and later scratch writers when the shared
+         * batch encoder allows concurrent dispatches. Serial encoders already
+         * guarantee dispatch order; tracked buffers order separate encoders. */
+        if (enc.dispatchType == MTLDispatchTypeConcurrent)
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned,
                                            "Inkling2 attention decode")) return 0;
