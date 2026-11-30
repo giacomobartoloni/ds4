@@ -1308,6 +1308,166 @@ kernel void kernel_inkling2_attention_prefill(
     }
 }
 
+/* Experimental split-K prefill: separate old FP16 and new FP32 rows,
+ * with the same FP16 rounding as the original prefill kernel. */
+kernel void kernel_inkling2_attention_prefill_split_partial(
+        constant ds4_metal_args_inkling2_attention_prefill &args [[buffer(0)]],
+        device const float *query [[buffer(1)]],
+        device const half *key_cache [[buffer(2)]],
+        device const half *value_cache [[buffer(3)]],
+        device const float *new_key [[buffer(4)]],
+        device const float *new_value [[buffer(5)]],
+        device const float *relative_bias [[buffer(6)]],
+        device float *scratch [[buffer(7)]],
+        constant uint &token_base [[buffer(8)]],
+        constant uint &tile_count [[buffer(9)]],
+        uint simd_width [[threads_per_simdgroup]],
+        uint3 group [[threadgroup_position_in_grid]],
+        uint3 thread_position [[thread_position_in_threadgroup]],
+        uint3 threads_per_threadgroup [[threads_per_threadgroup]]) {
+    const uint lane = thread_position.x;
+    const uint lanes = threads_per_threadgroup.x;
+    const uint tile = group.x;
+    const uint head = group.y;
+    const uint local_token = group.z;
+    const uint token = token_base + local_token;
+    if (head >= args.query_heads || token >= args.n_tokens || tile >= tile_count) return;
+    const ulong visible = (ulong)args.old_count + token + 1ul;
+    const ulong tile_offset = (ulong)tile * 256ul;
+    /* Merge visits only tiles with at least one causal key. */
+    if (tile_offset >= visible) return;
+
+    threadgroup float partial[128];
+    threadgroup float accumulated_value[128];
+    threadgroup float current_logit;
+    threadgroup float maximum;
+    threadgroup float denominator;
+    threadgroup float old_scale;
+    threadgroup float new_scale;
+
+    const uint heads_per_kv = args.query_heads / args.kv_heads;
+    const uint kv_head = head / heads_per_kv;
+    const ulong query_position = args.first_position + token;
+    const ulong key_start = args.oldest_position + tile_offset;
+    const ulong key_end = args.oldest_position + min(tile_offset + 256ul, visible);
+    const float scale = rsqrt((float)args.head_dim);
+    const ulong query_row = (ulong)token * args.query_heads + head;
+    const device float *q = query + query_row * args.head_dim;
+    accumulated_value[lane] = 0.0f;
+    if (lane == 0u) {
+        maximum = -INFINITY;
+        denominator = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (ulong position = key_start; position < key_end; position++) {
+        const bool from_batch = position >= args.first_position;
+        const uint ring = (uint)(position % args.capacity);
+        const ulong old_row =
+            ((ulong)ring * args.kv_heads + kv_head) * args.head_dim;
+        const ulong batch_row =
+            ((position - args.first_position) * args.kv_heads + kv_head) *
+            args.head_dim;
+        float dot_value = 0.0f;
+        for (uint dim = lane; dim < args.head_dim; dim += lanes) {
+            const float key_value = from_batch
+                ? float(half(new_key[batch_row + dim]))
+                : float(key_cache[old_row + dim]);
+            dot_value += q[dim] * key_value;
+        }
+        partial[lane] = dot_value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = lanes >> 1u; stride >= simd_width; stride >>= 1u) {
+            if (lane < stride) partial[lane] += partial[lane + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // The remaining butterfly fits within one SIMD group. Lane zero
+        // observes the same descending-stride sum as the shared-memory tree.
+        float dot = partial[lane];
+        for (uint stride = simd_width >> 1u; stride > 0u; stride >>= 1u) {
+            dot += simd_shuffle_down(dot, ushort(stride));
+        }
+
+        const ulong distance = query_position - position;
+        const float bias = args.relative_extent != 0u &&
+                           distance < args.relative_extent
+            ? relative_bias[query_row * args.relative_extent + distance] : 0.0f;
+        if (lane == 0u) {
+            current_logit = dot * scale + bias;
+            const float next_maximum = max(maximum, current_logit);
+            old_scale = denominator == 0.0f
+                ? 0.0f : exp(maximum - next_maximum);
+            new_scale = exp(current_logit - next_maximum);
+            denominator = denominator * old_scale + new_scale;
+            maximum = next_maximum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float value = lane < args.head_dim
+            ? (from_batch
+                ? float(half(new_value[batch_row + lane]))
+                : float(value_cache[old_row + lane]))
+            : 0.0f;
+        accumulated_value[lane] = accumulated_value[lane] * old_scale +
+                                  new_scale * value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const ulong offset = (((ulong)local_token * args.query_heads + head) *
+                          tile_count + tile) * (args.head_dim + 2u);
+    if (lane == 0u) {
+        scratch[offset] = maximum;
+        scratch[offset + 1u] = denominator;
+    }
+    if (lane < args.head_dim)
+        scratch[offset + 2u + lane] = accumulated_value[lane];
+}
+
+/* Per-query reduction: partials exclude the sink, which enters only here.
+ * Earlier queries never read scratch for future or empty tiles. */
+kernel void kernel_inkling2_attention_prefill_split_merge(
+        constant ds4_metal_args_inkling2_attention_prefill &args [[buffer(0)]],
+        device const float *scratch [[buffer(1)]],
+        device const float *sink_logits [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        constant uint &token_base [[buffer(4)]],
+        constant uint &tile_count [[buffer(5)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_threadgroup]]) {
+    const uint head = group.x;
+    const uint local_token = group.y;
+    const uint token = token_base + local_token;
+    if (head >= args.query_heads || token >= args.n_tokens) return;
+    const ulong query_row = (ulong)token * args.query_heads + head;
+    const uint valid_tiles = (uint)(((ulong)args.old_count + token + 256ul) / 256ul);
+    const ulong row = ((ulong)local_token * args.query_heads + head) *
+                      tile_count * (args.head_dim + 2u);
+    threadgroup float peak;
+    threadgroup float denom;
+    if (lane == 0u) {
+        const float sink = args.has_sink ? sink_logits[query_row] : -INFINITY;
+        float m = sink;
+        for (uint t = 0u; t < valid_tiles; ++t)
+            m = max(m, scratch[row + (ulong)t * (args.head_dim + 2u)]);
+        float z = args.has_sink ? exp(sink - m) : 0.0f;
+        for (uint t = 0u; t < valid_tiles; ++t) {
+            const ulong offset = row + (ulong)t * (args.head_dim + 2u);
+            z += exp(scratch[offset] - m) * scratch[offset + 1u];
+        }
+        peak = m;
+        denom = z;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < args.head_dim) {
+        float sum = 0.0f;
+        for (uint t = 0u; t < valid_tiles; ++t) {
+            const ulong offset = row + (ulong)t * (args.head_dim + 2u);
+            sum += exp(scratch[offset] - peak) * scratch[offset + 2u + lane];
+        }
+        out[query_row * args.head_dim + lane] = denom > 0.0f ? sum / denom : 0.0f;
+    }
+}
+
 /* Convert and append a batch into the FP16 ring after all causal queries have
  * consumed the old cache. For batches longer than the ring, each ring slot is
  * written exactly once by retaining only the newest rows. */

@@ -375,8 +375,72 @@ completes, including unretained-reference command buffers, and adds explicit
 ordering around attention in concurrent encoders. The new batch parity
 fixture uses the model's 24/8 head shape, 128 dimensions, relative extent
 1024, causal masking with future keys in the cache, scratch growth and
-reuse within one batch, and a dependent query. This follow-up has not yet
-been executed on the M4; rerun the focused test and benchmark (also with
-`DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1` for the focused test).
+reuse within one batch, and a dependent query. On the M4, both normal and
+`DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1` focused tests passed at c8d8836
+with max absolute batch error 1.10128894e-7. The full-8192 decode benchmark
+ran at 3.643 / 3.504 / 3.456 ms/op (mean 3.534 ms/op), approximately 3.92x
+faster than the historical cooperative baseline.
 Same-GGUF parity, long-context performance beyond 8192 keys, and end-to-end
 model throughput remain unverified.
+
+
+## Split-K batched prefill (M4)
+
+The M4 full-attention path selects split-K by default for the native
+24/8-head, 128-dimension shape, at most 32 query tokens and at least 2048
+total keys (old context plus the chunk). Larger batches, other devices or
+shapes, sliding and shorter attention retain the existing kernel.
+`DS4_METAL_DISABLE_INKLING2_PREFILL_SPLIT_K=1` rolls back to baseline
+(the presence of the variable disables the optimization, as with other
+Metal rollback switches). The original
+`DS4_INKLING2_PREFILL_SPLIT_K=0/1/auto` A/B override remains available:
+0 selects baseline, 1 requests split-K subject to causal/size guards,
+and auto or unset uses the device and shape policy. The rollback switch
+takes precedence.
+Each partial threadgroup handles one query/head and up to 256 causal
+keys; old keys and values come from the FP16 ring, new rows from the
+contiguous FP32 chunk with the same FP16 rounding as baseline.
+The merge visits only nonempty causal tiles and adds each query's
+sink once.
+
+Scratch is device-owned and limited to 32 MiB for the active allocation,
+with at most 32 query tokens per internal dispatch chunk. A replaced
+allocation stays alive until pending commands complete. The scratch
+limit does not constrain the model scheduler's 512-token chunk capacity;
+the wrapper partitions the query rows without appending KV between
+subchunks. Allocation failure falls back to baseline.
+
+The focused test compares both paths on the same tensors (24/8 heads,
+128 dimensions, relative extent 1024), with wraparound, threshold/tile
+boundaries, multiple chunks, near-maximum absolute positions, optional
+bias/sink, sliding fallback, and repeated dispatches in one command
+batch. The M4 benchmark alternates baseline and experimental prefill on
+the same synthetic inputs with 2048/8192 cached keys and 8/32/128/512
+query tokens, reporting ms/chunk, ms/query and speedup. Run:
+
+```sh
+make test-inkling2-metal
+DS4_METAL_UNRETAINED_COMMAND_BUFFERS=1 make test-inkling2-metal
+make inkling2-metal-m4-bench
+```
+
+Measured at ccbd1a9 on Apple M4 (32 GiB), both standard and unretained
+focused tests passed, with max absolute prefill error 4.55975533e-6
+(8e-5 tolerance). Alternating same-input A/B, mean of three runs after
+one warmup per path:
+
+| Cached keys | Query tokens | Baseline ms/chunk | Split-K ms/chunk | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 2048 | 8 | 7.181 | 5.911 | 1.215x |
+| 8192 | 8 | 27.449 | 21.511 | 1.276x |
+| 8192 | 32 | 92.461 | 82.880 | 1.116x |
+| 8192 | 128 | 344.670 | 330.358 | 1.043x |
+| 8192 | 512 | 1410.912 | 1414.850 | 0.997x |
+
+The small-batch default is deliberately conservative; at 512 tokens the
+baseline already has sufficient query-level parallelism. The new
+dispatch-counter assertions exercise default/auto, rollback and forced
+paths at the 2048-key and 32/33-token boundaries. The automatic policy
+still needs M4 validation. These are isolated synthetic operator
+measurements, not end-to-end throughput. Other Apple GPU generations,
+contexts beyond 8192 cached keys and real GGUF parity remain unverified.

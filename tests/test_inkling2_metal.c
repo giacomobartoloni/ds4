@@ -2691,6 +2691,169 @@ cleanup:
     return ok;
 }
 
+/* Same-input A/B against the original prefill, including a partial tile,
+ * wrapped old cache, new-row FP16 rounding and a multi-chunk batch. */
+static int test_attention_prefill_splitk(void) {
+    enum { QH = 24, KVH = 8, DIM = 128, CAP = 4096, MAX_T = 33,
+           EXTENT = 1024, QW = QH * DIM, KW = KVH * DIM };
+    const char *env = "DS4_INKLING2_PREFILL_SPLIT_K";
+    const char *disable = "DS4_METAL_DISABLE_INKLING2_PREFILL_SPLIT_K";
+    const char *prior = getenv(env);
+    const char *prior_disable = getenv(disable);
+    char *saved = prior ? strdup(prior) : NULL;
+    char *saved_disable = prior_disable ? strdup(prior_disable) : NULL;
+    const char *baseline_kernel = "kernel_inkling2_attention_prefill";
+    const char *partial_kernel = "kernel_inkling2_attention_prefill_split_partial";
+    const char *merge_kernel = "kernel_inkling2_attention_prefill_split_merge";
+    const size_t cn = (size_t)CAP * KW, qn = (size_t)MAX_T * QW;
+    const size_t kn = (size_t)MAX_T * KW, bn = (size_t)MAX_T * QH * EXTENT;
+    const size_t sn = (size_t)MAX_T * QH;
+    uint16_t *keys = malloc(cn * sizeof(*keys)), *values = malloc(cn * sizeof(*values));
+    float *q = malloc(qn * sizeof(*q)), *nk = malloc(kn * sizeof(*nk));
+    float *nv = malloc(kn * sizeof(*nv)), *bias = malloc(bn * sizeof(*bias));
+    float *sink = malloc(sn * sizeof(*sink));
+    float *expected = malloc(qn * sizeof(*expected)), *actual = malloc(qn * sizeof(*actual));
+    ds4_gpu_tensor *tk = NULL, *tv = NULL, *tq = NULL, *tnk = NULL, *tnv = NULL;
+    ds4_gpu_tensor *tb = NULL, *ts = NULL, *tr[2] = {NULL}, *to[2] = {NULL};
+    int ok = 1, changed = 0, batch_open = 0, auto_device = -1;
+    CHECK((!prior || saved) && (!prior_disable || saved_disable));
+    changed = 1;
+    CHECK(unsetenv(disable) == 0);
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    CHECK(keys && values && q && nk && nv && bias && sink && expected && actual);
+    for (size_t i = 0; i < cn; ++i) {
+        static const uint16_t h[] = {0x3800u, 0xbc00u, 0x3400u, 0x3c00u};
+        const size_t row = i / KW;
+        keys[i] = h[(i + row / 7u + row / 257u) % 4u];
+        values[i] = h[(i / 3u + row / 11u + row / 251u + 1u) % 4u];
+    }
+    for (size_t i = 0; i < qn; ++i)
+        q[i] = (float)((int)((i + i / QW) % 31u) - 15) / 19.0f;
+    for (size_t i = 0; i < kn; ++i) {
+        nk[i] = (float)((int)((i + i / KW) % 17u) - 8) / 13.0f;
+        nv[i] = (float)((int)((i / 3u + i / KW) % 19u) - 9) / 11.0f;
+    }
+    for (size_t i = 0; i < bn; ++i)
+        bias[i] = (float)((int)((i + i / EXTENT) % 23u) - 11) / 17.0f;
+    for (size_t i = 0; i < sn; ++i)
+        sink[i] = (float)((int)(i % 25u) - 12) / 3.0f;
+    tk = upload(keys, cn * sizeof(*keys)); tv = upload(values, cn * sizeof(*values));
+    tq = upload(q, qn * sizeof(*q)); tnk = upload(nk, kn * sizeof(*nk));
+    tnv = upload(nv, kn * sizeof(*nv)); tb = upload(bias, bn * sizeof(*bias));
+    ts = upload(sink, sn * sizeof(*sink));
+    CHECK(tk && tv && tq && tnk && tnv && tb && ts);
+    for (unsigned i = 0; i < 2; ++i) {
+        tr[i] = ds4_gpu_tensor_alloc(qn * sizeof(float));
+        to[i] = ds4_gpu_tensor_alloc(qn * sizeof(float));
+        CHECK(tr[i] && to[i]);
+    }
+    const uint32_t old_counts[] = {2046u, 2047u, 2048u, CAP, CAP, 2048u, CAP};
+    const uint32_t tokens[] = {1u, 2u, 3u, MAX_T, 3u, 3u, 32u};
+    for (unsigned c = 0; c < sizeof(tokens) / sizeof(tokens[0]); ++c) {
+        const uint32_t old = old_counts[c], n = tokens[c];
+        const uint64_t first = c == 4u ? UINT64_MAX - n : (uint64_t)CAP + 3u;
+        const uint64_t oldest = first - old;
+        const uint32_t window = c == 5u ? 1024u : 0u;
+        const uint32_t extent = c == 2u ? 0u : EXTENT;
+        const ds4_gpu_tensor *b = extent ? tb : NULL;
+        const bool eligible = window == 0u && (uint64_t)old + n >= 2048u;
+        uint64_t base_before = ds4_gpu_test_kernel_runs(baseline_kernel);
+        uint64_t partial_before = ds4_gpu_test_kernel_runs(partial_kernel);
+        uint64_t merge_before = ds4_gpu_test_kernel_runs(merge_kernel);
+        CHECK(setenv(env, "0", 1) == 0);
+        for (unsigned i = 0; i < 2; ++i)
+            CHECK(ds4_gpu_inkling2_attention_prefill_tensor(
+                tr[i], tq, tk, tv, tnk, tnv, b, i ? NULL : ts,
+                QH, KVH, DIM, CAP, old, n, oldest, first, window, extent));
+        CHECK(ds4_gpu_test_kernel_runs(baseline_kernel) == base_before + 2u);
+        CHECK(ds4_gpu_test_kernel_runs(partial_kernel) == partial_before);
+        CHECK(ds4_gpu_test_kernel_runs(merge_kernel) == merge_before);
+        base_before = ds4_gpu_test_kernel_runs(baseline_kernel);
+        CHECK(setenv(env, "1", 1) == 0);
+        CHECK(ds4_gpu_begin_commands());
+        batch_open = 1;
+        /* Separate output buffers prevent the second call hiding errors
+         * in the first; different sink settings distinguish the results. */
+        for (unsigned i = 0; i < 2; ++i)
+            CHECK(ds4_gpu_inkling2_attention_prefill_tensor(
+                to[i], tq, tk, tv, tnk, tnv, b, i ? NULL : ts,
+                QH, KVH, DIM, CAP, old, n, oldest, first, window, extent));
+        batch_open = 0;
+        CHECK(ds4_gpu_end_commands());
+        const uint64_t forced_chunks = eligible ? 2u * ((n + 31u) / 32u) : 0u;
+        CHECK(ds4_gpu_test_kernel_runs(partial_kernel) == partial_before + forced_chunks);
+        CHECK(ds4_gpu_test_kernel_runs(merge_kernel) == merge_before + forced_chunks);
+        CHECK(ds4_gpu_test_kernel_runs(baseline_kernel) == base_before + (eligible ? 0u : 2u));
+        const size_t count = (size_t)n * QW;
+        float max_error = 0.0f;
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(ds4_gpu_tensor_read(tr[i], 0, expected, count * sizeof(float)));
+            CHECK(ds4_gpu_tensor_read(to[i], 0, actual, count * sizeof(float)));
+            for (size_t k = 0; k < count; ++k)
+                if (!near_record(actual[k], expected[k], 8e-5f, &max_error)) {
+                    fprintf(stderr, "Inkling2 split-K prefill mismatch old=%u tokens=%u sink=%u index=%zu: %.9g vs %.9g\n",
+                            old, n, i == 0u, k, actual[k], expected[k]);
+                    ok = 0;
+                    goto cleanup;
+                }
+        }
+        fprintf(stderr, "Inkling2 split-K prefill parity old=%u tokens=%u window=%u max_abs=%.9g\n",
+                old, n, window, max_error);
+
+        /* The default and explicit auto mode must agree. On an eligible
+         * device, the first small-batch case establishes auto admission;
+         * the following cases pin the threshold, 32/33 and SWA boundaries. */
+        const bool auto_shape = eligible && n <= 32u;
+        for (unsigned mode = 0; mode < 3u; ++mode) {
+            base_before = ds4_gpu_test_kernel_runs(baseline_kernel);
+            partial_before = ds4_gpu_test_kernel_runs(partial_kernel);
+            merge_before = ds4_gpu_test_kernel_runs(merge_kernel);
+            if (mode == 0u) {
+                CHECK(unsetenv(env) == 0);
+            } else if (mode == 1u) {
+                CHECK(setenv(env, "auto", 1) == 0);
+            } else {
+                CHECK(setenv(env, "1", 1) == 0);
+                CHECK(setenv(disable, "1", 1) == 0);
+            }
+            CHECK(ds4_gpu_inkling2_attention_prefill_tensor(
+                to[0], tq, tk, tv, tnk, tnv, b, ts,
+                QH, KVH, DIM, CAP, old, n, oldest, first, window, extent));
+            const uint64_t partials = ds4_gpu_test_kernel_runs(partial_kernel) - partial_before;
+            CHECK(partials <= 1u);
+            CHECK(ds4_gpu_test_kernel_runs(merge_kernel) == merge_before + partials);
+            CHECK(ds4_gpu_test_kernel_runs(baseline_kernel) == base_before + 1u - partials);
+            if (mode == 0u && auto_shape && auto_device < 0)
+                auto_device = partials != 0u;
+            CHECK(partials == (uint64_t)(mode != 2u && auto_shape && auto_device == 1));
+            CHECK(ds4_gpu_tensor_read(tr[0], 0, expected, count * sizeof(float)));
+            CHECK(ds4_gpu_tensor_read(to[0], 0, actual, count * sizeof(float)));
+            for (size_t k = 0; k < count; ++k)
+                CHECK(near(actual[k], expected[k], 8e-5f));
+            if (mode == 0u)
+                fprintf(stderr, "Inkling2 split-K prefill auto old=%u tokens=%u window=%u kernel=%s\n",
+                        old, n, window, partials ? "split-K" : "baseline");
+        }
+        CHECK(unsetenv(disable) == 0);
+    }
+cleanup:
+    if (batch_open && !ds4_gpu_end_commands()) ok = 0;
+    ds4_gpu_test_set_flags(0u);
+    if (changed && (saved ? setenv(env, saved, 1) : unsetenv(env))) ok = 0;
+    if (changed && (saved_disable ? setenv(disable, saved_disable, 1) : unsetenv(disable))) ok = 0;
+    free(saved);
+    free(saved_disable);
+    ds4_gpu_tensor_free(tk); ds4_gpu_tensor_free(tv); ds4_gpu_tensor_free(tq);
+    ds4_gpu_tensor_free(tnk); ds4_gpu_tensor_free(tnv);
+    ds4_gpu_tensor_free(tb); ds4_gpu_tensor_free(ts);
+    for (unsigned i = 0; i < 2; ++i) {
+        ds4_gpu_tensor_free(tr[i]); ds4_gpu_tensor_free(to[i]);
+    }
+    free(keys); free(values); free(q); free(nk); free(nv);
+    free(bias); free(sink); free(expected); free(actual);
+    return ok;
+}
+
 int main(void) {
     int ok = 1;
     if (!ds4_gpu_init()) {
@@ -2721,6 +2884,7 @@ int main(void) {
     CHECK(test_attention_and_shortconv());
     CHECK(test_attention_splitk_long());
     CHECK(test_attention_splitk_batch());
+    CHECK(test_attention_prefill_splitk());
     CHECK(test_loop_mix_and_control_metal());
     CHECK(test_gpu_context_owns_independent_visit_state());
     fprintf(stderr,
