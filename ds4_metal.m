@@ -24962,17 +24962,24 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
         (sink_logits && !ds4_gpu_inkling2_tensor_fits(
             sink_logits, sink_bytes, "batched attention sinks"))) return 0;
 
-    /* Experimental: the existing batched kernel already parallelizes over
-     * query rows. Enable split-K only for explicit same-input A/B evaluation.
-     * Bound transient storage independently of the configured context size. */
+    /* M4 A/B: split-K wins on small query batches, not on the full
+     * 512-token chunk. Read the rollback/override at dispatch time so
+     * same-engine tests and benchmarks can switch paths. */
     const char *split_env = getenv("DS4_INKLING2_PREFILL_SPLIT_K");
+    const bool force_split = split_env && strcmp(split_env, "1") == 0;
+    const bool auto_split =
+        (!split_env || strcmp(split_env, "auto") == 0) &&
+        ds4_gpu_device_name_contains("Apple M4") &&
+        query_heads == 24u && kv_heads == 8u && head_dim == 128u &&
+        n_tokens <= 32u;
+    const bool use_split = (force_split || auto_split) &&
+        getenv("DS4_METAL_DISABLE_INKLING2_PREFILL_SPLIT_K") == NULL;
     const uint64_t total_keys = (uint64_t)old_count + n_tokens;
     const uint32_t tiles = (uint32_t)((total_keys + 255u) / 256u);
     const uint64_t scratch_limit = 32ull * 1024u * 1024u;
     const uint64_t tile_row_bytes = (uint64_t)tiles * (head_dim + 2u) * sizeof(float);
     uint32_t chunk = 0u;
-    if (split_env && strcmp(split_env, "1") == 0 &&
-        sliding_window == 0u && total_keys >= 2048u &&
+    if (use_split && sliding_window == 0u && total_keys >= 2048u &&
         tile_row_bytes <= scratch_limit / query_heads) {
         const uint64_t token_bytes = tile_row_bytes * query_heads;
         chunk = (uint32_t)(scratch_limit / token_bytes);
@@ -25002,7 +25009,11 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
             : "kernel_inkling2_attention_prefill");
         id<MTLComputePipelineState> merge = chunk
             ? ds4_gpu_get_pipeline("kernel_inkling2_attention_prefill_split_merge") : nil;
-        if (chunk && !merge) return 0;
+        if (chunk && (!pipeline || !merge)) {
+            if (force_split) return 0;
+            chunk = 0u;
+            pipeline = ds4_gpu_get_pipeline("kernel_inkling2_attention_prefill");
+        }
         if (!pipeline) return 0;
         ds4_gpu_inkling2_attention_prefill_args args = {
             .query_heads = query_heads,
@@ -25039,6 +25050,7 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
         [enc setBuffer:ds4_gpu_tensor_buffer(relative_bias)
                 offset:ds4_gpu_tensor_offset(relative_bias) atIndex:6];
         if (!chunk) {
+            DS4_TEST_NOTE("kernel_inkling2_attention_prefill");
             [enc setBuffer:ds4_gpu_tensor_buffer(sink_logits)
                     offset:ds4_gpu_tensor_offset(sink_logits) atIndex:7];
             [enc setBuffer:ds4_gpu_tensor_buffer(out)
@@ -25068,6 +25080,7 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
                         offset:ds4_gpu_tensor_offset(scratch) atIndex:7];
                 [enc setBytes:&base length:sizeof(base) atIndex:8];
                 [enc setBytes:&tiles length:sizeof(tiles) atIndex:9];
+                DS4_TEST_NOTE("kernel_inkling2_attention_prefill_split_partial");
                 [enc dispatchThreadgroups:MTLSizeMake(tiles, query_heads, rows)
                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 /* Serial encoders order dispatches; concurrent ones need
@@ -25084,6 +25097,7 @@ int ds4_gpu_inkling2_attention_prefill_tensor(
                         offset:ds4_gpu_tensor_offset(out) atIndex:3];
                 [enc setBytes:&base length:sizeof(base) atIndex:4];
                 [enc setBytes:&tiles length:sizeof(tiles) atIndex:5];
+                DS4_TEST_NOTE("kernel_inkling2_attention_prefill_split_merge");
                 [enc dispatchThreadgroups:MTLSizeMake(query_heads, rows, 1)
                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (enc.dispatchType == MTLDispatchTypeConcurrent)

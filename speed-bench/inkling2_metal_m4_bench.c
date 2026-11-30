@@ -71,8 +71,11 @@ static int run_prefill_ab(const ds4_gpu_tensor *keys,
     static const uint32_t counts[] = {2048u, CONTEXT, CONTEXT, CONTEXT, CONTEXT};
     static const uint32_t chunks[] = {8u, 8u, 32u, 128u, 512u};
     const char *env = "DS4_INKLING2_PREFILL_SPLIT_K";
+    const char *disable = "DS4_METAL_DISABLE_INKLING2_PREFILL_SPLIT_K";
     const char *prior = getenv(env);
+    const char *prior_disable = getenv(disable);
     char *saved = prior ? strdup(prior) : NULL;
+    char *saved_disable = prior_disable ? strdup(prior_disable) : NULL;
     const uint64_t qbytes = (uint64_t)MAX_T * QW * sizeof(float);
     const uint64_t kvbytes = (uint64_t)MAX_T * KW * sizeof(float);
     const uint64_t bbytes = (uint64_t)MAX_T * QUERY_HEADS * SLIDING_WINDOW * sizeof(float);
@@ -80,8 +83,11 @@ static int run_prefill_ab(const ds4_gpu_tensor *keys,
     float *host = calloc(1, (size_t)bbytes);
     ds4_gpu_tensor *q = NULL, *nk = NULL, *nv = NULL, *bias = NULL;
     ds4_gpu_tensor *sink = NULL, *out = NULL;
-    int ok = host && (!prior || saved), changed = 0;
+    int ok = host && (!prior || saved) && (!prior_disable || saved_disable);
+    int changed = 0;
     if (!ok) goto cleanup;
+    changed = 1;
+    if (unsetenv(disable) != 0) { ok = 0; goto cleanup; }
     q = ds4_gpu_tensor_alloc(qbytes); nk = ds4_gpu_tensor_alloc(kvbytes);
     nv = ds4_gpu_tensor_alloc(kvbytes); bias = ds4_gpu_tensor_alloc(bbytes);
     sink = ds4_gpu_tensor_alloc(sbytes); out = ds4_gpu_tensor_alloc(qbytes);
@@ -103,7 +109,6 @@ static int run_prefill_ab(const ds4_gpu_tensor *keys,
                 const uint32_t split = (run + k) % 2u;
                 ok = setenv(env, split ? "1" : "0", 1) == 0;
                 if (!ok) break;
-                changed = 1;
                 const double start = monotonic_ms();
                 ok = ds4_gpu_inkling2_attention_prefill_tensor(
                     out, q, keys, values, nk, nv, bias, sink,
@@ -123,7 +128,8 @@ static int run_prefill_ab(const ds4_gpu_tensor *keys,
     }
 cleanup:
     if (changed && (saved ? setenv(env, saved, 1) : unsetenv(env))) ok = 0;
-    free(saved); free(host);
+    if (changed && (saved_disable ? setenv(disable, saved_disable, 1) : unsetenv(disable))) ok = 0;
+    free(saved); free(saved_disable); free(host);
     ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(nk); ds4_gpu_tensor_free(nv);
     ds4_gpu_tensor_free(bias); ds4_gpu_tensor_free(sink); ds4_gpu_tensor_free(out);
     return ok;
